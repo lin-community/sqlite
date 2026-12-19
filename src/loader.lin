@@ -1,0 +1,551 @@
+//! Cross-platform dynamic loader (`LoadLibraryA` / `dlopen`) and SQLite3 C API vtable.
+
+import std.ffi
+import std.os
+
+// --- Platform Dynamic Library Primitives ---
+
+@When(BuildTarget.OS == .Windows)
+@Extern("LoadLibraryA", lib: "kernel32")
+fun win_load_library(name: *U8) -> ?*ffi.CVoid
+
+@When(BuildTarget.OS == .Windows)
+@Extern("GetProcAddress", lib: "kernel32")
+fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
+
+@When(BuildTarget.OS == .Windows)
+@Extern("FreeLibrary", lib: "kernel32")
+fun win_free_library(handle: *ffi.CVoid) -> I32
+
+@When(BuildTarget.IS_UNIX)
+@Extern("dlopen", lib: "dl")
+fun unix_dlopen(name: *U8, flags: I32) -> ?*ffi.CVoid
+
+@When(BuildTarget.IS_UNIX)
+@Extern("dlsym", lib: "dl")
+fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
+
+@When(BuildTarget.IS_UNIX)
+@Extern("dlclose", lib: "dl")
+fun unix_dlclose(handle: *ffi.CVoid) -> I32
+
+@When(BuildTarget.OS == .Windows)
+fun DynOpen(path: String) -> ?*ffi.CVoid {
+	let cpath = unsafe ffi.ToCString(path)
+	defer {
+		unsafe ffi.Free(cpath as *ffi.CVoid)
+	}
+	unsafe win_load_library(cpath)
+}
+
+@When(BuildTarget.IS_UNIX)
+fun DynOpen(path: String) -> ?*ffi.CVoid {
+	let cpath = unsafe ffi.ToCString(path)
+	defer {
+		unsafe ffi.Free(cpath as *ffi.CVoid)
+	}
+	// RTLD_LAZY = 1 across Linux, macOS, and FreeBSD.
+	unsafe unix_dlopen(cpath, 1)
+}
+
+@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+fun DynOpen(path: String) -> ?*ffi.CVoid {
+	_ = path
+	.None
+}
+
+@When(BuildTarget.OS == .Windows)
+fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
+	let cname = unsafe ffi.ToCString(name)
+	defer {
+		unsafe ffi.Free(cname as *ffi.CVoid)
+	}
+	unsafe win_get_proc_address(handle, cname)
+}
+
+@When(BuildTarget.IS_UNIX)
+fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
+	let cname = unsafe ffi.ToCString(name)
+	defer {
+		unsafe ffi.Free(cname as *ffi.CVoid)
+	}
+	unsafe unix_dlsym(handle, cname)
+}
+
+@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
+	_ = handle
+	_ = name
+	.None
+}
+
+@When(BuildTarget.OS == .Windows)
+fun DynClose(handle: *ffi.CVoid) {
+	_ = unsafe win_free_library(handle)
+}
+
+@When(BuildTarget.IS_UNIX)
+fun DynClose(handle: *ffi.CVoid) {
+	_ = unsafe unix_dlclose(handle)
+}
+
+@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+fun DynClose(handle: *ffi.CVoid) {
+	_ = handle
+}
+
+@When(BuildTarget.OS == .Windows)
+fun HostOsName() -> String {
+	"windows"
+}
+
+@When(BuildTarget.OS == .MacOS)
+fun HostOsName() -> String {
+	"macos"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+fun HostOsName() -> String {
+	"linux"
+}
+
+// --- Library Path Resolution ---
+
+fun AppendUnique(list: List[String], item: String) {
+	if item == "" { return }
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == item { return }
+		i += 1
+	}
+	list.Push(item)
+}
+
+/// Returns the ordered list of candidate shared library names/paths for a given OS name.
+///
+/// Order of precedence:
+/// 1. `overridePath` (if non-empty)
+/// 2. `envPath` (typically from `LIN_SQLITE_LIB`, if non-empty)
+/// 3. Platform-standard shared library names and fallback system locations
+pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+	let list: List[String] = []
+	AppendUnique(list, overridePath)
+	AppendUnique(list, envPath)
+
+	if osName == "windows" {
+		AppendUnique(list, "sqlite3.dll")
+		AppendUnique(list, "libsqlite3-0.dll")
+		AppendUnique(list, "libsqlite3.dll")
+	} else if osName == "macos" || osName == "darwin" {
+		AppendUnique(list, "libsqlite3.dylib")
+		AppendUnique(list, "/usr/lib/libsqlite3.dylib")
+		AppendUnique(list, "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib")
+		AppendUnique(list, "/usr/local/opt/sqlite/lib/libsqlite3.dylib")
+	} else {
+		AppendUnique(list, "libsqlite3.so.0")
+		AppendUnique(list, "libsqlite3.so")
+		AppendUnique(list, "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0")
+		AppendUnique(list, "/usr/lib/aarch64-linux-gnu/libsqlite3.so.0")
+		AppendUnique(list, "/usr/lib64/libsqlite3.so.0")
+		AppendUnique(list, "/usr/lib/libsqlite3.so.0")
+	}
+	list
+}
+
+/// Returns the candidate shared library paths for the current host platform,
+/// honoring `overridePath` and the `LIN_SQLITE_LIB` environment variable.
+pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {
+	let envPath = match os.LookupEnv("LIN_SQLITE_LIB") {
+		.Some(v) => v
+		.None => ""
+	}
+	ResolveLibraryCandidates(overridePath, envPath, HostOsName())
+}
+
+// --- SQLite3 C API Function Pointer Table ---
+
+struct SqliteApi {
+	handle: *ffi.CVoid
+	path: String
+	libversion: ffi.CFunc[() -> ?*U8]
+	libversionNumber: ffi.CFunc[() -> I32]
+	openV2: ffi.CFunc[(*U8, *?*ffi.CVoid, I32, ?*U8) -> I32]
+	closeV2: ffi.CFunc[(*ffi.CVoid) -> I32]
+	errmsg: ffi.CFunc[(*ffi.CVoid) -> ?*U8]
+	errcode: ffi.CFunc[(*ffi.CVoid) -> I32]
+	extendedErrcode: ffi.CFunc[(*ffi.CVoid) -> I32]
+	exec: ffi.CFunc[(*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid, ?*?*U8) -> I32]
+	free: ffi.CFunc[(*ffi.CVoid) -> Unit]
+	prepareV2: ffi.CFunc[(*ffi.CVoid, *U8, I32, *?*ffi.CVoid, ?*?*U8) -> I32]
+	step: ffi.CFunc[(*ffi.CVoid) -> I32]
+	reset: ffi.CFunc[(*ffi.CVoid) -> I32]
+	clearBindings: ffi.CFunc[(*ffi.CVoid) -> I32]
+	finalize: ffi.CFunc[(*ffi.CVoid) -> I32]
+	bindParameterCount: ffi.CFunc[(*ffi.CVoid) -> I32]
+	bindParameterIndex: ffi.CFunc[(*ffi.CVoid, *U8) -> I32]
+	bindNull: ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+	bindInt: ffi.CFunc[(*ffi.CVoid, I32, I32) -> I32]
+	bindInt64: ffi.CFunc[(*ffi.CVoid, I32, I64) -> I32]
+	bindDouble: ffi.CFunc[(*ffi.CVoid, I32, F64) -> I32]
+	bindText: ffi.CFunc[(*ffi.CVoid, I32, ?*U8, I32, ISize) -> I32]
+	bindBlob: ffi.CFunc[(*ffi.CVoid, I32, ?*ffi.CVoid, I32, ISize) -> I32]
+	columnCount: ffi.CFunc[(*ffi.CVoid) -> I32]
+	columnType: ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+	columnName: ffi.CFunc[(*ffi.CVoid, I32) -> ?*U8]
+	columnInt: ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+	columnInt64: ffi.CFunc[(*ffi.CVoid, I32) -> I64]
+	columnDouble: ffi.CFunc[(*ffi.CVoid, I32) -> F64]
+	columnText: ffi.CFunc[(*ffi.CVoid, I32) -> ?*U8]
+	columnBlob: ffi.CFunc[(*ffi.CVoid, I32) -> ?*ffi.CVoid]
+	columnBytes: ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+	changes: ffi.CFunc[(*ffi.CVoid) -> I32]
+	lastInsertRowid: ffi.CFunc[(*ffi.CVoid) -> I64]
+	busyTimeout: ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+	getAutocommit: ffi.CFunc[(*ffi.CVoid) -> I32]
+}
+
+fun RequireSym(handle: *ffi.CVoid, name: String) -> *ffi.CVoid ! SqliteError {
+	match DynSym(handle, name) {
+		.Some(ptr) => .Ok(ptr)
+		.None => .Err(SqliteError.New(ERR_SYMBOL_NOT_FOUND, "missing SQLite3 symbol: " + name))
+	}
+}
+
+fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^SqliteApi ! SqliteError {
+	// Some Windows builds (e.g. CPython / AWS CLI) compile SQLite with SQLITE_OMIT_AUTOINIT,
+	// requiring an explicit idempotent sqlite3_initialize() call before opening any database.
+	if let .Some(pInit) = DynSym(handle, "sqlite3_initialize") {
+		let initFn = pInit as ffi.CFunc[() -> I32]
+		let rc = unsafe initFn.Call()
+		if rc != SQLITE_OK {
+			return .Err(SqliteError.New(rc, "sqlite3_initialize failed"))
+		}
+	}
+
+	let pLibversion = try RequireSym(handle, "sqlite3_libversion")
+	let pLibversionNumber = try RequireSym(handle, "sqlite3_libversion_number")
+	let pOpenV2 = try RequireSym(handle, "sqlite3_open_v2")
+	let pCloseV2 = match DynSym(handle, "sqlite3_close_v2") {
+		.Some(p) => p
+		.None => try RequireSym(handle, "sqlite3_close")
+	}
+	let pErrmsg = try RequireSym(handle, "sqlite3_errmsg")
+	let pErrcode = try RequireSym(handle, "sqlite3_errcode")
+	let pExtendedErrcode = match DynSym(handle, "sqlite3_extended_errcode") {
+		.Some(p) => p
+		.None => pErrcode
+	}
+	let pExec = try RequireSym(handle, "sqlite3_exec")
+	let pFree = try RequireSym(handle, "sqlite3_free")
+	let pPrepareV2 = try RequireSym(handle, "sqlite3_prepare_v2")
+	let pStep = try RequireSym(handle, "sqlite3_step")
+	let pReset = try RequireSym(handle, "sqlite3_reset")
+	let pClearBindings = try RequireSym(handle, "sqlite3_clear_bindings")
+	let pFinalize = try RequireSym(handle, "sqlite3_finalize")
+	let pBindParameterCount = try RequireSym(handle, "sqlite3_bind_parameter_count")
+	let pBindParameterIndex = try RequireSym(handle, "sqlite3_bind_parameter_index")
+	let pBindNull = try RequireSym(handle, "sqlite3_bind_null")
+	let pBindInt = try RequireSym(handle, "sqlite3_bind_int")
+	let pBindInt64 = try RequireSym(handle, "sqlite3_bind_int64")
+	let pBindDouble = try RequireSym(handle, "sqlite3_bind_double")
+	let pBindText = try RequireSym(handle, "sqlite3_bind_text")
+	let pBindBlob = try RequireSym(handle, "sqlite3_bind_blob")
+	let pColumnCount = try RequireSym(handle, "sqlite3_column_count")
+	let pColumnType = try RequireSym(handle, "sqlite3_column_type")
+	let pColumnName = try RequireSym(handle, "sqlite3_column_name")
+	let pColumnInt = try RequireSym(handle, "sqlite3_column_int")
+	let pColumnInt64 = try RequireSym(handle, "sqlite3_column_int64")
+	let pColumnDouble = try RequireSym(handle, "sqlite3_column_double")
+	let pColumnText = try RequireSym(handle, "sqlite3_column_text")
+	let pColumnBlob = try RequireSym(handle, "sqlite3_column_blob")
+	let pColumnBytes = try RequireSym(handle, "sqlite3_column_bytes")
+	let pChanges = try RequireSym(handle, "sqlite3_changes")
+	let pLastInsertRowid = try RequireSym(handle, "sqlite3_last_insert_rowid")
+	let pBusyTimeout = try RequireSym(handle, "sqlite3_busy_timeout")
+	let pGetAutocommit = try RequireSym(handle, "sqlite3_get_autocommit")
+
+	.Ok(box SqliteApi{
+		handle: handle
+		path: path
+		libversion: pLibversion as ffi.CFunc[() -> ?*U8]
+		libversionNumber: pLibversionNumber as ffi.CFunc[() -> I32]
+		openV2: pOpenV2 as ffi.CFunc[(*U8, *?*ffi.CVoid, I32, ?*U8) -> I32]
+		closeV2: pCloseV2 as ffi.CFunc[(*ffi.CVoid) -> I32]
+		errmsg: pErrmsg as ffi.CFunc[(*ffi.CVoid) -> ?*U8]
+		errcode: pErrcode as ffi.CFunc[(*ffi.CVoid) -> I32]
+		extendedErrcode: pExtendedErrcode as ffi.CFunc[(*ffi.CVoid) -> I32]
+		exec: pExec as ffi.CFunc[(*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid, ?*?*U8) -> I32]
+		free: pFree as ffi.CFunc[(*ffi.CVoid) -> Unit]
+		prepareV2: pPrepareV2 as ffi.CFunc[(*ffi.CVoid, *U8, I32, *?*ffi.CVoid, ?*?*U8) -> I32]
+		step: pStep as ffi.CFunc[(*ffi.CVoid) -> I32]
+		reset: pReset as ffi.CFunc[(*ffi.CVoid) -> I32]
+		clearBindings: pClearBindings as ffi.CFunc[(*ffi.CVoid) -> I32]
+		finalize: pFinalize as ffi.CFunc[(*ffi.CVoid) -> I32]
+		bindParameterCount: pBindParameterCount as ffi.CFunc[(*ffi.CVoid) -> I32]
+		bindParameterIndex: pBindParameterIndex as ffi.CFunc[(*ffi.CVoid, *U8) -> I32]
+		bindNull: pBindNull as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+		bindInt: pBindInt as ffi.CFunc[(*ffi.CVoid, I32, I32) -> I32]
+		bindInt64: pBindInt64 as ffi.CFunc[(*ffi.CVoid, I32, I64) -> I32]
+		bindDouble: pBindDouble as ffi.CFunc[(*ffi.CVoid, I32, F64) -> I32]
+		bindText: pBindText as ffi.CFunc[(*ffi.CVoid, I32, ?*U8, I32, ISize) -> I32]
+		bindBlob: pBindBlob as ffi.CFunc[(*ffi.CVoid, I32, ?*ffi.CVoid, I32, ISize) -> I32]
+		columnCount: pColumnCount as ffi.CFunc[(*ffi.CVoid) -> I32]
+		columnType: pColumnType as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+		columnName: pColumnName as ffi.CFunc[(*ffi.CVoid, I32) -> ?*U8]
+		columnInt: pColumnInt as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+		columnInt64: pColumnInt64 as ffi.CFunc[(*ffi.CVoid, I32) -> I64]
+		columnDouble: pColumnDouble as ffi.CFunc[(*ffi.CVoid, I32) -> F64]
+		columnText: pColumnText as ffi.CFunc[(*ffi.CVoid, I32) -> ?*U8]
+		columnBlob: pColumnBlob as ffi.CFunc[(*ffi.CVoid, I32) -> ?*ffi.CVoid]
+		columnBytes: pColumnBytes as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+		changes: pChanges as ffi.CFunc[(*ffi.CVoid) -> I32]
+		lastInsertRowid: pLastInsertRowid as ffi.CFunc[(*ffi.CVoid) -> I64]
+		busyTimeout: pBusyTimeout as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+		getAutocommit: pGetAutocommit as ffi.CFunc[(*ffi.CVoid) -> I32]
+	})
+}
+
+unsafe var gDefaultApi: ?^SqliteApi = .None
+
+fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
+	if overridePath == "" {
+		if let .Some(cached) = unsafe gDefaultApi {
+			return .Ok(cached)
+		}
+	}
+
+	let candidates = CandidateLibraryPaths(overridePath)
+	var tried = ""
+	var i: I64 = 0
+	for i < candidates.Len() {
+		let cand = candidates[i]
+		if tried != "" {
+			tried = tried + ", "
+		}
+		tried = tried + cand
+		if let .Some(handle) = DynOpen(cand) {
+			match LoadApiFromHandle(handle, cand) {
+				.Ok(api) => {
+					if overridePath == "" {
+						unsafe {
+							gDefaultApi = .Some(api)
+						}
+					}
+					return .Ok(api)
+				}
+				.Err(err) => {
+					DynClose(handle)
+					return .Err(err)
+				}
+			}
+		}
+		i += 1
+	}
+
+	.Err(SqliteError.New(ERR_LIBRARY_NOT_FOUND, "unable to load SQLite3 shared library (tried: " + tried + "); set LIN_SQLITE_LIB or install sqlite3"))
+}
+
+/// Explicitly loads the SQLite3 shared library from `path` and sets it as the default backend.
+pub fun LoadLibraryFrom(path: String) -> Unit ! SqliteError {
+	let api = try LoadApi(path)
+	unsafe {
+		gDefaultApi = .Some(api)
+	}
+	.Ok(.())
+}
+
+/// Returns `true` if a usable SQLite3 shared library can be loaded on this machine.
+pub fun IsAvailable() -> Bool {
+	match LoadApi("") {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+/// Returns the library name/path that was loaded, or `""` if not loaded yet.
+pub fun LoadedLibraryPath() -> String {
+	match unsafe gDefaultApi {
+		.Some(api) => api.path
+		.None => ""
+	}
+}
+
+/// Returns the runtime SQLite3 library version string (e.g. `"3.46.1"`).
+pub fun LibVersion() -> String ! SqliteError {
+	let api = try LoadApi("")
+	let f = api.libversion
+	let p = unsafe f.Call()
+	match p {
+		.Some(ptr) => .Ok(unsafe ffi.StringFromC(ptr))
+		.None => .Ok("")
+	}
+}
+
+/// Returns the runtime SQLite3 numeric version (e.g. `3046001` for 3.46.1).
+pub fun LibVersionNumber() -> I32 ! SqliteError {
+	let api = try LoadApi("")
+	let f = api.libversionNumber
+	.Ok(unsafe f.Call())
+}
+
+def SqliteApi {
+	fun CallOpenV2(self, path: *U8, outDb: *?*ffi.CVoid, flags: I32, vfs: ?*U8) -> I32 {
+		let f = self.openV2
+		unsafe f.Call(path, outDb, flags, vfs)
+	}
+
+	fun CallCloseV2(self, db: *ffi.CVoid) -> I32 {
+		let f = self.closeV2
+		unsafe f.Call(db)
+	}
+
+	fun CallErrmsg(self, db: *ffi.CVoid) -> ?*U8 {
+		let f = self.errmsg
+		unsafe f.Call(db)
+	}
+
+	fun CallExtendedErrcode(self, db: *ffi.CVoid) -> I32 {
+		let f = self.extendedErrcode
+		unsafe f.Call(db)
+	}
+
+	fun CallExec(self, db: *ffi.CVoid, sql: *U8, cb: ?*ffi.CVoid, arg: ?*ffi.CVoid, errOut: ?*?*U8) -> I32 {
+		let f = self.exec
+		unsafe f.Call(db, sql, cb, arg, errOut)
+	}
+
+	fun CallFree(self, ptr: *ffi.CVoid) {
+		let f = self.free
+		unsafe f.Call(ptr)
+	}
+
+	fun CallPrepareV2(self, db: *ffi.CVoid, sql: *U8, nBytes: I32, outStmt: *?*ffi.CVoid, tail: ?*?*U8) -> I32 {
+		let f = self.prepareV2
+		unsafe f.Call(db, sql, nBytes, outStmt, tail)
+	}
+
+	fun CallStep(self, stmt: *ffi.CVoid) -> I32 {
+		let f = self.step
+		unsafe f.Call(stmt)
+	}
+
+	fun CallReset(self, stmt: *ffi.CVoid) -> I32 {
+		let f = self.reset
+		unsafe f.Call(stmt)
+	}
+
+	fun CallClearBindings(self, stmt: *ffi.CVoid) -> I32 {
+		let f = self.clearBindings
+		unsafe f.Call(stmt)
+	}
+
+	fun CallFinalize(self, stmt: *ffi.CVoid) -> I32 {
+		let f = self.finalize
+		unsafe f.Call(stmt)
+	}
+
+	fun CallBindParameterCount(self, stmt: *ffi.CVoid) -> I32 {
+		let f = self.bindParameterCount
+		unsafe f.Call(stmt)
+	}
+
+	fun CallBindParameterIndex(self, stmt: *ffi.CVoid, name: *U8) -> I32 {
+		let f = self.bindParameterIndex
+		unsafe f.Call(stmt, name)
+	}
+
+	fun CallBindNull(self, stmt: *ffi.CVoid, idx: I32) -> I32 {
+		let f = self.bindNull
+		unsafe f.Call(stmt, idx)
+	}
+
+	fun CallBindInt(self, stmt: *ffi.CVoid, idx: I32, val: I32) -> I32 {
+		let f = self.bindInt
+		unsafe f.Call(stmt, idx, val)
+	}
+
+	fun CallBindInt64(self, stmt: *ffi.CVoid, idx: I32, val: I64) -> I32 {
+		let f = self.bindInt64
+		unsafe f.Call(stmt, idx, val)
+	}
+
+	fun CallBindDouble(self, stmt: *ffi.CVoid, idx: I32, val: F64) -> I32 {
+		let f = self.bindDouble
+		unsafe f.Call(stmt, idx, val)
+	}
+
+	fun CallBindText(self, stmt: *ffi.CVoid, idx: I32, text: ?*U8, nBytes: I32, destructor: ISize) -> I32 {
+		let f = self.bindText
+		unsafe f.Call(stmt, idx, text, nBytes, destructor)
+	}
+
+	fun CallBindBlob(self, stmt: *ffi.CVoid, idx: I32, data: ?*ffi.CVoid, nBytes: I32, destructor: ISize) -> I32 {
+		let f = self.bindBlob
+		unsafe f.Call(stmt, idx, data, nBytes, destructor)
+	}
+
+	fun CallColumnCount(self, stmt: *ffi.CVoid) -> I32 {
+		let f = self.columnCount
+		unsafe f.Call(stmt)
+	}
+
+	fun CallColumnType(self, stmt: *ffi.CVoid, col: I32) -> I32 {
+		let f = self.columnType
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnName(self, stmt: *ffi.CVoid, col: I32) -> ?*U8 {
+		let f = self.columnName
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnInt(self, stmt: *ffi.CVoid, col: I32) -> I32 {
+		let f = self.columnInt
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnInt64(self, stmt: *ffi.CVoid, col: I32) -> I64 {
+		let f = self.columnInt64
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnDouble(self, stmt: *ffi.CVoid, col: I32) -> F64 {
+		let f = self.columnDouble
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnText(self, stmt: *ffi.CVoid, col: I32) -> ?*U8 {
+		let f = self.columnText
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnBlob(self, stmt: *ffi.CVoid, col: I32) -> ?*ffi.CVoid {
+		let f = self.columnBlob
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallColumnBytes(self, stmt: *ffi.CVoid, col: I32) -> I32 {
+		let f = self.columnBytes
+		unsafe f.Call(stmt, col)
+	}
+
+	fun CallChanges(self, db: *ffi.CVoid) -> I32 {
+		let f = self.changes
+		unsafe f.Call(db)
+	}
+
+	fun CallLastInsertRowid(self, db: *ffi.CVoid) -> I64 {
+		let f = self.lastInsertRowid
+		unsafe f.Call(db)
+	}
+
+	fun CallBusyTimeout(self, db: *ffi.CVoid, ms: I32) -> I32 {
+		let f = self.busyTimeout
+		unsafe f.Call(db, ms)
+	}
+
+	fun CallGetAutocommit(self, db: *ffi.CVoid) -> I32 {
+		let f = self.getAutocommit
+		unsafe f.Call(db)
+	}
+}

@@ -1,0 +1,533 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// --- Offline Unit Tests (always run, no external SQLite DLL required) ---
+
+@Test
+fun TestErrorCodesAndFormatting(t: ^testing.Test) {
+	t.Equal(ResultCodeName(SQLITE_OK), "SQLITE_OK")
+	t.Equal(ResultCodeName(SQLITE_ERROR), "SQLITE_ERROR")
+	t.Equal(ResultCodeName(SQLITE_CONSTRAINT), "SQLITE_CONSTRAINT")
+	t.Equal(ResultCodeName(SQLITE_ROW), "SQLITE_ROW")
+	t.Equal(ResultCodeName(SQLITE_DONE), "SQLITE_DONE")
+	t.Equal(ResultCodeName(ERR_LIBRARY_NOT_FOUND), "ERR_LIBRARY_NOT_FOUND")
+	t.Equal(ResultCodeName(ERR_DATABASE_CLOSED), "ERR_DATABASE_CLOSED")
+
+	// Extended constraint code (SQLITE_CONSTRAINT_UNIQUE = 2067 = (8 << 8) | 19)
+	let extErr = SqliteError.WithContext(SQLITE_CONSTRAINT, 2067, "UNIQUE constraint failed: users.email", "INSERT INTO users VALUES (?)")
+	t.Equal(extErr.PrimaryCode(), SQLITE_CONSTRAINT)
+	t.Assert(extErr.IsConstraint())
+	t.Assert(!extErr.IsBusy())
+	t.Assert(!extErr.IsLibraryMissing())
+	let formatted = extErr.ToString()
+	t.Assert(formatted.Contains("SQLITE_CONSTRAINT"))
+	t.Assert(formatted.Contains("2067"))
+	t.Assert(formatted.Contains("UNIQUE constraint failed"))
+	t.Assert(formatted.Contains("INSERT INTO users"))
+
+	let busyErr = SqliteError.New(SQLITE_BUSY, "database is locked")
+	t.Assert(busyErr.IsBusy())
+	t.Assert(!busyErr.IsConstraint())
+
+	let missingErr = SqliteError.New(ERR_LIBRARY_NOT_FOUND, "missing sqlite3.dll")
+	t.Assert(missingErr.IsLibraryMissing())
+	t.Equal(missingErr.PrimaryCode(), ERR_LIBRARY_NOT_FOUND)
+}
+
+@Test
+fun TestColumnTypesValuesAndRows(t: ^testing.Test) {
+	t.Equal(ColumnType.FromRaw(SQLITE_INTEGER).ToString(), "INTEGER")
+	t.Equal(ColumnType.FromRaw(SQLITE_FLOAT).ToString(), "FLOAT")
+	t.Equal(ColumnType.FromRaw(SQLITE_TEXT).ToString(), "TEXT")
+	t.Equal(ColumnType.FromRaw(SQLITE_BLOB).ToString(), "BLOB")
+	t.Equal(ColumnType.FromRaw(SQLITE_NULL).ToString(), "NULL")
+	t.Equal(ColumnType.FromRaw(999).ToString(), "NULL")
+
+	t.Equal(TransactionMode.Deferred.BeginSql(), "BEGIN DEFERRED")
+	t.Equal(TransactionMode.Immediate.BeginSql(), "BEGIN IMMEDIATE")
+	t.Equal(TransactionMode.Exclusive.BeginSql(), "BEGIN EXCLUSIVE")
+
+	let vNull = Value.Null
+	let vInt = Value.Integer(42)
+	let vFloat = Value.Float(3.5)
+	let vText = Value.Text("lin")
+	let blobBytes: List[U8] = [0x01, 0x00, 0xFF]
+	let vBlob = Value.Blob(blobBytes)
+
+	t.Assert(vNull.IsNull())
+	t.Equal(vNull.ToString(), "NULL")
+	t.Assert(!vInt.IsNull())
+	t.Equal(vInt.Type().ToString(), "INTEGER")
+	t.Equal(vInt.ToString(), "42")
+	t.Equal(vText.Type().ToString(), "TEXT")
+	t.Equal(vText.ToString(), "lin")
+	t.Equal(vBlob.Type().ToString(), "BLOB")
+	t.Equal(vBlob.ToString(), "<blob:3 bytes>")
+
+	let row = Row{
+		columns: ["id", "score", "name", "payload", "note"]
+		values: [vInt, vFloat, vText, vBlob, vNull]
+	}
+	t.Equal(row.Len(), 5)
+	t.Assert(!row.IsNull(0))
+	t.Assert(row.IsNull(4))
+	t.Assert(row.IsNull(99))
+
+	match row.ColumnName(2) {
+		.Some(name) => t.Equal(name, "name")
+		.None => t.Fail("expected column name")
+	}
+	match row.GetInt(0) {
+		.Some(n) => t.Equal(n, 42)
+		.None => t.Fail("expected int")
+	}
+	match row.GetFloat(1) {
+		.Some(f) => t.Assert(f > 3.49 && f < 3.51)
+		.None => t.Fail("expected float")
+	}
+	match row.GetText(2) {
+		.Some(s) => t.Equal(s, "lin")
+		.None => t.Fail("expected text")
+	}
+	match row.GetBlob(3) {
+		.Some(b) => {
+			t.Equal(b.Len(), 3)
+			t.Equal(b[0] as I64, 1)
+			t.Equal(b[1] as I64, 0)
+			t.Equal(b[2] as I64, 255)
+		}
+		.None => t.Fail("expected blob")
+	}
+	match row.GetByName("name") {
+		.Some(v) => match v.AsText() {
+			.Some(s) => t.Equal(s, "lin")
+			.None => t.Fail("expected text by name")
+		}
+		.None => t.Fail("expected row column by name")
+	}
+	match row.GetByName("missing") {
+		.Some(_) => t.Fail("unexpected column")
+		.None => {}
+	}
+}
+
+@Test
+fun TestLibraryPathResolution(t: ^testing.Test) {
+	let win = ResolveLibraryCandidates("C:\\custom\\sqlite3.dll", "sqlite3.dll", "windows")
+	t.Assert(win.Len() >= 3)
+	t.Equal(win[0], "C:\\custom\\sqlite3.dll")
+	t.Equal(win[1], "sqlite3.dll")
+
+	let mac = ResolveLibraryCandidates("", "/custom/libsqlite3.dylib", "macos")
+	t.Equal(mac[0], "/custom/libsqlite3.dylib")
+	t.Equal(mac[1], "libsqlite3.dylib")
+
+	let linux = ResolveLibraryCandidates("", "", "linux")
+	t.Equal(linux[0], "libsqlite3.so.0")
+	t.Equal(linux[1], "libsqlite3.so")
+}
+
+// --- End-to-End SQLite3 Tests (auto-run when sqlite3 shared library is available) ---
+
+@Test
+fun TestSqliteEndToEndCrudAndTypes(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	match LibVersion() {
+		.Ok(ver) => t.Assert(ver.Len() > 0)
+		.Err(e) => t.Fail("LibVersion failed: " + e.ToString())
+	}
+	match LibVersionNumber() {
+		.Ok(num) => t.Assert(num >= 3000000)
+		.Err(e) => t.Fail("LibVersionNumber failed: " + e.ToString())
+	}
+
+	let db = match Database.OpenMemory() {
+
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		_ = db.Close()
+	}
+
+	match db.Exec("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, i32_col INTEGER, i64_col INTEGER, f64_col REAL, txt_col TEXT, blob_col BLOB, opt_col TEXT);") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("CREATE TABLE failed: " + e.ToString())
+	}
+
+	// Prepared statement with explicit typed bindings (including empty text/blob and embedded NUL bytes)
+	let ins = match db.Prepare("INSERT INTO items (i32_col, i64_col, f64_col, txt_col, blob_col, opt_col) VALUES (?, ?, ?, ?, ?, ?)") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare INSERT failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = ins.Finalize()
+	}
+
+	t.Equal(ins.BindParameterCount(), 6)
+	let rawBlob: List[U8] = [0xDE, 0xAD, 0x00, 0xBE, 0xEF]
+	match ins.BindInt(1, 12345) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindInt failed: " + e.ToString())
+	}
+	match ins.BindI64(2, 9000000000001) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindI64 failed: " + e.ToString())
+	}
+	match ins.BindF64(3, 3.14159) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindF64 failed: " + e.ToString())
+	}
+	match ins.BindText(4, "hello sqlite 世界") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindText failed: " + e.ToString())
+	}
+	match ins.BindBlob(5, rawBlob) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindBlob failed: " + e.ToString())
+	}
+	match ins.BindNull(6) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindNull failed: " + e.ToString())
+	}
+
+	match ins.Step() {
+		.Ok(StepResult.Done) => {}
+		.Ok(StepResult.Row) => t.Fail("expected Done on INSERT")
+		.Err(e) => t.Fail("Step INSERT failed: " + e.ToString())
+	}
+	t.Equal(db.Changes(), 1)
+	t.Equal(db.LastInsertRowId(), 1)
+
+	// Reset + ClearBindings + re-bind empty text & empty blob
+	match ins.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset failed: " + e.ToString())
+	}
+	match ins.ClearBindings() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ClearBindings failed: " + e.ToString())
+	}
+	let emptyBlob: List[U8] = []
+	_ = ins.BindInt(1, -7)
+	_ = ins.BindI64(2, -9000000000002)
+	_ = ins.BindF64(3, -0.25)
+	_ = ins.BindText(4, "")
+	_ = ins.BindBlob(5, emptyBlob)
+	_ = ins.BindText(6, "present")
+	match ins.Step() {
+		.Ok(StepResult.Done) => {}
+		.Ok(StepResult.Row) => t.Fail("expected Done on second INSERT")
+		.Err(e) => t.Fail("Step second INSERT failed: " + e.ToString())
+	}
+	t.Equal(db.LastInsertRowId(), 2)
+
+	// Query with low-level Statement column accessors
+	let sel = match db.Prepare("SELECT id, i32_col, i64_col, f64_col, txt_col, blob_col, opt_col FROM items ORDER BY id") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare SELECT failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = sel.Finalize()
+	}
+
+	t.Equal(sel.ColumnCount(), 7)
+	t.Equal(sel.ColumnName(0), "id")
+	t.Equal(sel.ColumnName(4), "txt_col")
+	t.Equal(sel.ColumnName(5), "blob_col")
+
+	// Row 1
+	match sel.Step() {
+		.Ok(StepResult.Row) => {}
+		.Ok(StepResult.Done) => t.Fail("expected Row 1")
+		.Err(e) => t.Fail("Step Row 1 failed: " + e.ToString())
+	}
+	t.Equal(sel.ColumnType(1).ToString(), "INTEGER")
+	t.Equal(sel.ColumnType(3).ToString(), "FLOAT")
+	t.Equal(sel.ColumnType(4).ToString(), "TEXT")
+	t.Equal(sel.ColumnType(5).ToString(), "BLOB")
+	t.Equal(sel.ColumnType(6).ToString(), "NULL")
+	t.Assert(sel.ColumnIsNull(6))
+	t.Equal(sel.ColumnInt(1), 12345)
+	t.Equal(sel.ColumnI64(2), 9000000000001)
+	let f = sel.ColumnF64(3)
+	t.Assert(f > 3.1415 && f < 3.1416)
+	t.Equal(sel.ColumnText(4), "hello sqlite 世界")
+	let gotBlob = sel.ColumnBlob(5)
+	t.Equal(gotBlob.Len(), 5)
+	t.Equal(gotBlob[0] as I64, 0xDE)
+	t.Equal(gotBlob[2] as I64, 0x00)
+	t.Equal(gotBlob[4] as I64, 0xEF)
+
+	// Row 2 (empty text and empty blob must NOT be NULL)
+	match sel.Step() {
+		.Ok(StepResult.Row) => {}
+		.Ok(StepResult.Done) => t.Fail("expected Row 2")
+		.Err(e) => t.Fail("Step Row 2 failed: " + e.ToString())
+	}
+	t.Equal(sel.ColumnType(4).ToString(), "TEXT")
+	t.Equal(sel.ColumnText(4), "")
+	t.Equal(sel.ColumnType(5).ToString(), "BLOB")
+	t.Equal(sel.ColumnBlob(5).Len(), 0)
+	t.Equal(sel.ColumnText(6), "present")
+
+	match sel.Step() {
+		.Ok(StepResult.Done) => {}
+		.Ok(StepResult.Row) => t.Fail("expected Done after Row 2")
+		.Err(e) => t.Fail("Step Done failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestSqliteNamedParamsAndQueryHelpers(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);")
+
+	// Named parameter binding
+	let stmt = match db.Prepare("INSERT INTO users (name, age) VALUES (:name, :age)") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare named failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	match stmt.BindNamed(":name", .Text("Alice")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindNamed :name failed: " + e.ToString())
+	}
+	match stmt.BindNamed(":age", .Integer(30)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BindNamed :age failed: " + e.ToString())
+	}
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done")
+	}
+
+	// Unknown named parameter returns ERR_INVALID_PARAMETER
+	match stmt.BindNamed(":nope", .Integer(1)) {
+		.Ok(_) => t.Fail("expected error for unknown named param")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_PARAMETER)
+	}
+
+	// Parameterized Execute / Query / QueryOne
+	match db.Execute("INSERT INTO users (name, age) VALUES (?, ?)", [.Text("Bob"), .Integer(25)]) {
+		.Ok(changed) => t.Equal(changed, 1)
+		.Err(e) => t.Fail("Execute failed: " + e.ToString())
+	}
+
+	match db.Query("SELECT id, name, age FROM users WHERE age >= ? ORDER BY age ASC", [.Integer(20)]) {
+		.Ok(rows) => {
+			t.Equal(rows.Len(), 2)
+			match rows[0].GetByName("name") {
+				.Some(v) => t.Equal(v.ToString(), "Bob")
+				.None => t.Fail("expected Bob")
+			}
+			match rows[1].GetByName("name") {
+				.Some(v) => t.Equal(v.ToString(), "Alice")
+				.None => t.Fail("expected Alice")
+			}
+		}
+		.Err(e) => t.Fail("Query failed: " + e.ToString())
+	}
+
+	match db.QueryOne("SELECT name, age FROM users WHERE name = ?", [.Text("Alice")]) {
+		.Ok(.Some(row)) => {
+			match row.GetInt(1) {
+				.Some(age) => t.Equal(age, 30)
+				.None => t.Fail("expected age 30")
+			}
+		}
+		.Ok(.None) => t.Fail("expected row for Alice")
+		.Err(e) => t.Fail("QueryOne failed: " + e.ToString())
+	}
+
+	match db.QueryOne("SELECT name FROM users WHERE name = ?", [.Text("Nobody")]) {
+		.Ok(.None) => {}
+		.Ok(.Some(_)) => t.Fail("expected None for Nobody")
+		.Err(e) => t.Fail("QueryOne Nobody failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, balance INTEGER NOT NULL);")
+	t.Assert(!db.InTransaction())
+
+	// Manual Begin + Commit
+	match db.Begin() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Begin failed: " + e.ToString())
+	}
+	t.Assert(db.InTransaction())
+	_ = db.Execute("INSERT INTO accounts (email, balance) VALUES (?, ?)", [.Text("a@example.com"), .Integer(100)])
+	match db.Commit() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Commit failed: " + e.ToString())
+	}
+	t.Assert(!db.InTransaction())
+
+	// Manual BeginWith + Rollback
+	match db.BeginWith(.Immediate) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("BeginWith failed: " + e.ToString())
+	}
+	t.Assert(db.InTransaction())
+	_ = db.Execute("UPDATE accounts SET balance = 999 WHERE email = ?", [.Text("a@example.com")])
+	match db.Rollback() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Rollback failed: " + e.ToString())
+	}
+	t.Assert(!db.InTransaction())
+
+	match db.QueryOne("SELECT balance FROM accounts WHERE email = ?", [.Text("a@example.com")]) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(bal) => t.Equal(bal, 100)
+			.None => t.Fail("expected balance")
+		}
+		_ => t.Fail("expected row after rollback")
+	}
+
+	// Transaction helper: automatic rollback on error
+	let txErr = Transaction[I64](db, (tx) => {
+		_ = try tx.Execute("UPDATE accounts SET balance = 500 WHERE email = ?", [.Text("a@example.com")])
+		// Trigger UNIQUE constraint violation -> triggers rollback
+		tx.Execute("INSERT INTO accounts (email, balance) VALUES (?, ?)", [.Text("a@example.com"), .Integer(0)])
+	})
+	match txErr {
+		.Ok(_) => t.Fail("expected constraint error")
+		.Err(e) => {
+			t.Assert(e.IsConstraint())
+			t.Assert(e.message.Len() > 0)
+		}
+	}
+	t.Assert(!db.InTransaction())
+
+	// Balance remains 100 because Transaction rolled back
+	match db.QueryOne("SELECT balance FROM accounts WHERE email = ?", [.Text("a@example.com")]) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(bal) => t.Equal(bal, 100)
+			.None => t.Fail("expected balance")
+		}
+		_ => t.Fail("expected row after helper rollback")
+	}
+
+	// Transaction helper: automatic commit on Ok
+	let txOk = Transaction[I64](db, (tx) => { tx.Execute("UPDATE accounts SET balance = 250 WHERE email = ?", [.Text("a@example.com")]) })
+	match txOk {
+		.Ok(changed) => t.Equal(changed, 1)
+		.Err(e) => t.Fail("Transaction commit failed: " + e.ToString())
+	}
+
+	match db.QueryOne("SELECT balance FROM accounts WHERE email = ?", [.Text("a@example.com")]) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(bal) => t.Equal(bal, 250)
+			.None => t.Fail("expected balance 250")
+		}
+		_ => t.Fail("expected row after helper commit")
+	}
+
+	// SQL syntax error returns rich SqliteError with sqlite3_errmsg
+	match db.Exec("SELEC BROKEN SYNTAX") {
+		.Ok(_) => t.Fail("expected syntax error")
+		.Err(e) => {
+			t.Equal(e.PrimaryCode(), SQLITE_ERROR)
+			t.Assert(e.message.Len() > 0)
+		}
+	}
+
+	// Busy timeout + WithTransaction + Statement finalized guard + close + post-close error
+	match db.SetBusyTimeout(1000) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetBusyTimeout failed: " + e.ToString())
+	}
+	match db.WithTransaction((tx) => {
+		_ = try tx.Execute("UPDATE accounts SET balance = 300 WHERE email = ?", [.Text("a@example.com")])
+		.Ok(.())
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WithTransaction failed: " + e.ToString())
+	}
+	match db.QueryOne("SELECT balance FROM accounts WHERE email = ?", [.Text("a@example.com")]) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(bal) => t.Equal(bal, 300)
+			.None => t.Fail("expected balance 300")
+		}
+		_ => t.Fail("expected row after WithTransaction")
+	}
+
+	let finStmt = match db.Prepare("SELECT 1") {
+
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare SELECT 1 failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Assert(!finStmt.IsFinalized())
+	match finStmt.Finalize() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Finalize failed: " + e.ToString())
+	}
+	t.Assert(finStmt.IsFinalized())
+	match finStmt.Step() {
+		.Ok(_) => t.Fail("expected ERR_STATEMENT_FINALIZED")
+		.Err(e) => t.Equal(e.code, ERR_STATEMENT_FINALIZED)
+	}
+
+	match db.Close() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Close failed: " + e.ToString())
+	}
+	t.Assert(db.IsClosed())
+	match db.Exec("SELECT 1") {
+		.Ok(_) => t.Fail("expected ERR_DATABASE_CLOSED")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+}

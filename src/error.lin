@@ -1,0 +1,165 @@
+//! SQLite3 result codes and structured error type.
+
+// --- Primary SQLite3 Result Codes ---
+
+pub const SQLITE_OK: I32 = 0
+pub const SQLITE_ERROR: I32 = 1
+pub const SQLITE_INTERNAL: I32 = 2
+pub const SQLITE_PERM: I32 = 3
+pub const SQLITE_ABORT: I32 = 4
+pub const SQLITE_BUSY: I32 = 5
+pub const SQLITE_LOCKED: I32 = 6
+pub const SQLITE_NOMEM: I32 = 7
+pub const SQLITE_READONLY: I32 = 8
+pub const SQLITE_INTERRUPT: I32 = 9
+pub const SQLITE_IOERR: I32 = 10
+pub const SQLITE_CORRUPT: I32 = 11
+pub const SQLITE_NOTFOUND: I32 = 12
+pub const SQLITE_FULL: I32 = 13
+pub const SQLITE_CANTOPEN: I32 = 14
+pub const SQLITE_PROTOCOL: I32 = 15
+pub const SQLITE_EMPTY: I32 = 16
+pub const SQLITE_SCHEMA: I32 = 17
+pub const SQLITE_TOOBIG: I32 = 18
+pub const SQLITE_CONSTRAINT: I32 = 19
+pub const SQLITE_MISMATCH: I32 = 20
+pub const SQLITE_MISUSE: I32 = 21
+pub const SQLITE_NOLFS: I32 = 22
+pub const SQLITE_AUTH: I32 = 23
+pub const SQLITE_FORMAT: I32 = 24
+pub const SQLITE_RANGE: I32 = 25
+pub const SQLITE_NOTADB: I32 = 26
+pub const SQLITE_NOTICE: I32 = 27
+pub const SQLITE_WARNING: I32 = 28
+pub const SQLITE_ROW: I32 = 100
+pub const SQLITE_DONE: I32 = 101
+
+// --- Library / Binding Specific Codes (negative, distinct from SQLite codes) ---
+
+pub const ERR_LIBRARY_NOT_FOUND: I32 = -1
+pub const ERR_SYMBOL_NOT_FOUND: I32 = -2
+pub const ERR_DATABASE_CLOSED: I32 = -3
+pub const ERR_STATEMENT_FINALIZED: I32 = -4
+pub const ERR_INVALID_PARAMETER: I32 = -5
+
+/// Returns a human-readable symbolic name for a SQLite or binding result code.
+pub fun ResultCodeName(code: I32) -> String {
+	if code < 0 {
+		return match code {
+			-1 => "ERR_LIBRARY_NOT_FOUND"
+			-2 => "ERR_SYMBOL_NOT_FOUND"
+			-3 => "ERR_DATABASE_CLOSED"
+			-4 => "ERR_STATEMENT_FINALIZED"
+			-5 => "ERR_INVALID_PARAMETER"
+			_ => "ERR_UNKNOWN"
+		}
+	}
+	let primary = code & 0xFF
+	match primary {
+		0 => "SQLITE_OK"
+		1 => "SQLITE_ERROR"
+		2 => "SQLITE_INTERNAL"
+		3 => "SQLITE_PERM"
+		4 => "SQLITE_ABORT"
+		5 => "SQLITE_BUSY"
+		6 => "SQLITE_LOCKED"
+		7 => "SQLITE_NOMEM"
+		8 => "SQLITE_READONLY"
+		9 => "SQLITE_INTERRUPT"
+		10 => "SQLITE_IOERR"
+		11 => "SQLITE_CORRUPT"
+		12 => "SQLITE_NOTFOUND"
+		13 => "SQLITE_FULL"
+		14 => "SQLITE_CANTOPEN"
+		15 => "SQLITE_PROTOCOL"
+		16 => "SQLITE_EMPTY"
+		17 => "SQLITE_SCHEMA"
+		18 => "SQLITE_TOOBIG"
+		19 => "SQLITE_CONSTRAINT"
+		20 => "SQLITE_MISMATCH"
+		21 => "SQLITE_MISUSE"
+		22 => "SQLITE_NOLFS"
+		23 => "SQLITE_AUTH"
+		24 => "SQLITE_FORMAT"
+		25 => "SQLITE_RANGE"
+		26 => "SQLITE_NOTADB"
+		27 => "SQLITE_NOTICE"
+		28 => "SQLITE_WARNING"
+		100 => "SQLITE_ROW"
+		101 => "SQLITE_DONE"
+		_ => "SQLITE_UNKNOWN"
+	}
+}
+
+/// Rich error returned by SQLite3 operations, combining result code, extended code,
+/// `sqlite3_errmsg` diagnostic text, and optional SQL statement context.
+pub struct SqliteError {
+	pub code: I32
+	pub extendedCode: I32
+	pub message: String
+	pub sql: String
+}
+
+def SqliteError {
+	/// Constructs an error with primary code and message.
+	pub fun New(code: I32, message: String) -> SqliteError {
+		SqliteError{
+			code: code
+			extendedCode: code
+			message: message
+			sql: ""
+		}
+	}
+
+	/// Constructs an error with primary code, extended code, message, and SQL text.
+
+	pub fun WithContext(code: I32, extendedCode: I32, message: String, sql: String) -> SqliteError {
+		SqliteError{
+			code: code
+			extendedCode: extendedCode
+			message: message
+			sql: sql
+		}
+	}
+
+	/// Returns the primary (low 8-bit) SQLite result code, or negative binding error code.
+
+	pub fun PrimaryCode(self) -> I32 {
+		if self.code < 0 { return self.code }
+		self.code & 0xFF
+	}
+
+	/// Returns `true` if this error represents a constraint violation (`SQLITE_CONSTRAINT`).
+
+	pub fun IsConstraint(self) -> Bool {
+		self.PrimaryCode() == SQLITE_CONSTRAINT
+	}
+
+	/// Returns `true` if the database is busy or locked (`SQLITE_BUSY` / `SQLITE_LOCKED`).
+
+	pub fun IsBusy(self) -> Bool {
+		let p = self.PrimaryCode()
+		p == SQLITE_BUSY || p == SQLITE_LOCKED
+	}
+
+	/// Returns `true` if the SQLite shared library could not be loaded.
+
+	pub fun IsLibraryMissing(self) -> Bool {
+		self.code == ERR_LIBRARY_NOT_FOUND
+	}
+
+	/// Formats the error as a readable diagnostic string.
+
+	pub fun ToString(self) -> String {
+		let name = ResultCodeName(self.code)
+		var out = name + "(" + I64ToString(self.code as I64)
+		if self.extendedCode != self.code {
+			out = out + "/" + I64ToString(self.extendedCode as I64)
+		}
+		out = out + "): " + self.message
+		if self.sql != "" {
+			out = out + " [sql: " + self.sql + "]"
+		}
+		out
+	}
+}

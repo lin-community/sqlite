@@ -1,0 +1,249 @@
+//! Open flags, SQLite column types, dynamically-typed values, rows, and transaction modes.
+
+// --- SQLite3 Open Flags (`sqlite3_open_v2`) ---
+
+pub const OPEN_READONLY: I32 = 0x00000001
+pub const OPEN_READWRITE: I32 = 0x00000002
+pub const OPEN_CREATE: I32 = 0x00000004
+pub const OPEN_URI: I32 = 0x00000040
+pub const OPEN_MEMORY: I32 = 0x00000080
+pub const OPEN_NOMUTEX: I32 = 0x00008000
+pub const OPEN_FULLMUTEX: I32 = 0x00010000
+pub const OPEN_SHAREDCACHE: I32 = 0x00020000
+pub const OPEN_PRIVATECACHE: I32 = 0x00040000
+pub const OPEN_NOFOLLOW: I32 = 0x01000000
+
+/// Default flags used by `Database.Open`: read-write and create if missing.
+pub const OPEN_DEFAULT: I32 = OPEN_READWRITE | OPEN_CREATE
+
+// --- SQLite3 Fundamental Datatypes ---
+
+pub const SQLITE_INTEGER: I32 = 1
+pub const SQLITE_FLOAT: I32 = 2
+pub const SQLITE_TEXT: I32 = 3
+pub const SQLITE_BLOB: I32 = 4
+pub const SQLITE_NULL: I32 = 5
+
+/// SQLite storage class for a column or bound value.
+pub enum ColumnType {
+	Integer
+	Float
+	Text
+	Blob
+	Null
+}
+
+def ColumnType {
+	/// Maps a raw `sqlite3_column_type` integer constant to `ColumnType`.
+	pub fun FromRaw(raw: I32) -> ColumnType {
+		match raw {
+			1 => .Integer
+			2 => .Float
+			3 => .Text
+			4 => .Blob
+			_ => .Null
+		}
+	}
+
+	/// Returns the SQLite datatype name (`INTEGER`, `FLOAT`, `TEXT`, `BLOB`, `NULL`).
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Integer => "INTEGER"
+			.Float => "FLOAT"
+			.Text => "TEXT"
+			.Blob => "BLOB"
+			.Null => "NULL"
+		}
+	}
+}
+
+/// Result of advancing a prepared statement with `Statement.Step()`.
+pub enum StepResult {
+	Row
+	Done
+}
+
+/// Transaction locking behavior for `Database.BeginWith`.
+pub enum TransactionMode {
+	Deferred
+	Immediate
+	Exclusive
+}
+
+def TransactionMode {
+	/// Returns the SQL statement corresponding to this transaction mode.
+	pub fun BeginSql(self) -> String {
+		match self {
+			.Deferred => "BEGIN DEFERRED"
+			.Immediate => "BEGIN IMMEDIATE"
+			.Exclusive => "BEGIN EXCLUSIVE"
+		}
+	}
+}
+
+/// Dynamically-typed SQLite parameter or column value.
+pub enum Value {
+	Null
+	Integer(I64)
+	Float(F64)
+	Text(String)
+	Blob(List[U8])
+}
+
+def Value {
+	/// Returns the SQLite storage class of this value.
+	pub fun Type(self) -> ColumnType {
+		match self {
+			.Null => .Null
+			.Integer(_) => .Integer
+			.Float(_) => .Float
+			.Text(_) => .Text
+			.Blob(_) => .Blob
+		}
+	}
+
+	/// Returns `true` if this value is `.Null`.
+
+	pub fun IsNull(self) -> Bool {
+		match self {
+			.Null => true
+			_ => false
+		}
+	}
+
+	/// Extracts the `I64` payload if this value is `.Integer`.
+
+	pub fun AsInt(self) -> ?I64 {
+		match self {
+			.Integer(v) => .Some(v)
+			_ => .None
+		}
+	}
+
+	/// Extracts the `F64` payload if this value is `.Float` (or promotes `.Integer`).
+
+	pub fun AsFloat(self) -> ?F64 {
+		match self {
+			.Float(v) => .Some(v)
+			.Integer(v) => .Some(v as F64)
+			_ => .None
+		}
+	}
+
+	/// Extracts the `String` payload if this value is `.Text`.
+
+	pub fun AsText(self) -> ?String {
+		match self {
+			.Text(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	/// Extracts the `List[U8]` payload if this value is `.Blob`.
+
+	pub fun AsBlob(self) -> ?List[U8] {
+		match self {
+			.Blob(b) => .Some(b)
+			_ => .None
+		}
+	}
+
+	/// Formats the value for debugging or display.
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Null => "NULL"
+			.Integer(v) => I64ToString(v)
+			.Float(v) => "${v}"
+			.Text(s) => s
+			.Blob(b) => "<blob:" + I64ToString(b.Len()) + " bytes>"
+		}
+	}
+}
+
+/// A materialized result row returned by `Statement.ReadRow()`, `Database.Query()`, or `Database.QueryOne()`.
+pub struct Row {
+	pub columns: List[String]
+	pub values: List[Value]
+}
+
+def Row {
+	/// Returns the number of columns in this row.
+	pub fun Len(self) -> I64 {
+		self.values.Len()
+	}
+
+	/// Returns the column name at `index`, or `.None` if out of bounds.
+
+	pub fun ColumnName(self, index: I64) -> ?String {
+		if index < 0 || index >= self.columns.Len() { return .None }
+		.Some(self.columns[index])
+	}
+
+	/// Returns the value at `index`, or `.None` if out of bounds.
+
+	pub fun Get(self, index: I64) -> ?Value {
+		if index < 0 || index >= self.values.Len() { return .None }
+		.Some(self.values[index])
+	}
+
+	/// Finds a column by name and returns its value, or `.None` if not present.
+
+	pub fun GetByName(self, name: String) -> ?Value {
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			if self.columns[i] == name {
+				if i < self.values.Len() { return .Some(self.values[i]) }
+				return .None
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns `true` if column `index` is out of bounds or `NULL`.
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		match self.Get(index) {
+			.Some(v) => v.IsNull()
+			.None => true
+		}
+	}
+
+	/// Returns the integer value at `index`, or `.None`.
+
+	pub fun GetInt(self, index: I64) -> ?I64 {
+		match self.Get(index) {
+			.Some(v) => v.AsInt()
+			.None => .None
+		}
+	}
+
+	/// Returns the floating-point value at `index`, or `.None`.
+
+	pub fun GetFloat(self, index: I64) -> ?F64 {
+		match self.Get(index) {
+			.Some(v) => v.AsFloat()
+			.None => .None
+		}
+	}
+
+	/// Returns the text value at `index`, or `.None`.
+
+	pub fun GetText(self, index: I64) -> ?String {
+		match self.Get(index) {
+			.Some(v) => v.AsText()
+			.None => .None
+		}
+	}
+
+	/// Returns the blob value at `index`, or `.None`.
+
+	pub fun GetBlob(self, index: I64) -> ?List[U8] {
+		match self.Get(index) {
+			.Some(v) => v.AsBlob()
+			.None => .None
+		}
+	}
+}
