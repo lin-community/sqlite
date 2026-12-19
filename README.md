@@ -1,6 +1,6 @@
 # sqlite
 
-SQLite3 FFI bindings for [Lin](https://github.com/lin-lang/lin) built on `std.ffi` runtime dynamic loading (`LoadLibraryA` on Windows, `dlopen` on Linux/macOS/Unix).
+SQLite3 FFI bindings for [Lin](https://github.com/linlang-dev/lin) built on `std.ffi` runtime dynamic loading (`LoadLibraryA` on Windows, `dlopen` on Linux/macOS/Unix).
 
 基于 `std.ffi` 运行时动态加载的 Lin 语言 SQLite3 绑定库（Windows 使用 `LoadLibraryA`，Linux/macOS/Unix 使用 `dlopen`）。
 
