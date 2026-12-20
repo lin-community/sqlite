@@ -374,7 +374,9 @@ fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
 
 /// Explicitly loads the SQLite3 shared library from `path` and sets it as the default backend.
 pub fun LoadLibraryFrom(path: String) -> Unit ! SqliteError {
-	let api = try LoadApi(path)
+	// Always open a fresh uncached handle: LoadApi("") returns the cached ^SqliteApi,
+	// which would be double-closed when replacing gDefaultApi below.
+	let api = try LoadApiFromCandidates(CandidateLibraryPaths(path), false)
 	AcquireApiLoadLock()
 	let old = unsafe gDefaultApi
 	unsafe {

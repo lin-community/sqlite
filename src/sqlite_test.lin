@@ -693,3 +693,33 @@ fun TestLoadLibraryFromReplacesDefaultWithoutLeakOrCrash(t: ^testing.Test) {
 		_ => t.Fail("expected query result after LoadLibraryFrom")
 	}
 }
+
+@Test
+fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	match LoadLibraryFrom("") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom empty failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(LoadedLibraryPath().Len() > 0)
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+	match db.QueryOne("SELECT 7", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 7)
+			.None => t.Fail("expected 7 integer result")
+		}
+		_ => t.Fail("expected query result after LoadLibraryFrom(\"\")")
+	}
+}

@@ -6,3 +6,5 @@ description = "SQLite3 FFI bindings for Lin via std.ffi dynamic loading with pre
 description_zh = "基于 std.ffi 动态加载的 Lin 语言 SQLite3 绑定库，支持预处理语句、类型化绑定与事务。"
 license = "Apache-2.0"
 lin = ">=0.18.0"
+
+[dependencies]
