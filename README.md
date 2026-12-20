@@ -79,7 +79,7 @@ Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/sqlite" = "0.1.0"
+"lin-community/sqlite" = "0.1.1"
 ```
 
 Example:
