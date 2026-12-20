@@ -112,6 +112,10 @@ fun Main() -> Unit ! sqlite.SqliteError {
 
 ---
 
+## Transactions & Loader / 事务与加载器
+
+`Transaction[T]` and `Database.WithTransaction` roll back automatically if `COMMIT` fails (for example deferred foreign-key or busy errors), leaving the connection outside any open transaction. `LoadApi` tries all candidate libraries when an opened library lacks required SQLite symbols, lazy default loading is synchronized, and `LoadLibraryFrom` closes the previously loaded handle.
+
 ## Development & Testing / 开发与测试
 
 ```bash

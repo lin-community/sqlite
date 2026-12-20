@@ -36,8 +36,13 @@ pub fun Transaction[T](db: Database, work: (Database) -> T ! SqliteError) -> T !
 	try db.Begin()
 	match work(db) {
 		.Ok(val) => {
-			try db.Commit()
-			.Ok(val)
+			match db.Commit() {
+				.Ok(_) => .Ok(val)
+				.Err(err) => {
+					_ = db.Rollback()
+					.Err(err)
+				}
+			}
 		}
 		.Err(err) => {
 			_ = db.Rollback()
@@ -271,8 +276,13 @@ def Database {
 		try self.Begin()
 		match work(self) {
 			.Ok(_) => {
-				try self.Commit()
-				.Ok(.())
+				match self.Commit() {
+					.Ok(_) => .Ok(.())
+					.Err(err) => {
+						_ = self.Rollback()
+						.Err(err)
+					}
+				}
 			}
 			.Err(err) => {
 				_ = self.Rollback()

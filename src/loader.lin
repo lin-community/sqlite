@@ -2,6 +2,7 @@
 
 import std.ffi
 import std.os
+import core.atomic
 
 // --- Platform Dynamic Library Primitives ---
 
@@ -306,16 +307,24 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^SqliteApi ! SqliteEr
 }
 
 unsafe var gDefaultApi: ?^SqliteApi = .None
+unsafe var gApiLoadLock: atomic.Bool = atomic.Bool.New(false)
 
-fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
-	if overridePath == "" {
-		if let .Some(cached) = unsafe gDefaultApi {
-			return .Ok(cached)
+fun AcquireApiLoadLock() {
+	unsafe {
+		for !gApiLoadLock.CompareExchange(false, true) {
 		}
 	}
+}
 
-	let candidates = CandidateLibraryPaths(overridePath)
+fun ReleaseApiLoadLock() {
+	unsafe {
+		gApiLoadLock.Store(false)
+	}
+}
+
+fun LoadApiFromCandidates(candidates: List[String], cacheDefault: Bool) -> ^SqliteApi ! SqliteError {
 	var tried = ""
+	var firstOpenedErr: ?SqliteError = .None
 	var i: I64 = 0
 	for i < candidates.Len() {
 		let cand = candidates[i]
@@ -326,7 +335,7 @@ fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
 		if let .Some(handle) = DynOpen(cand) {
 			match LoadApiFromHandle(handle, cand) {
 				.Ok(api) => {
-					if overridePath == "" {
+					if cacheDefault {
 						unsafe {
 							gDefaultApi = .Some(api)
 						}
@@ -335,21 +344,45 @@ fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
 				}
 				.Err(err) => {
 					DynClose(handle)
-					return .Err(err)
+					if let .None = firstOpenedErr {
+						firstOpenedErr = .Some(err)
+					}
 				}
 			}
 		}
 		i += 1
 	}
-
+	if let .Some(err) = firstOpenedErr {
+		return .Err(SqliteError.New(err.code, err.message + " (tried: " + tried + ")"))
+	}
 	.Err(SqliteError.New(ERR_LIBRARY_NOT_FOUND, "unable to load SQLite3 shared library (tried: " + tried + "); set LIN_SQLITE_LIB or install sqlite3"))
+}
+
+fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
+	if overridePath == "" {
+		AcquireApiLoadLock()
+		defer {
+			ReleaseApiLoadLock()
+		}
+		if let .Some(cached) = unsafe gDefaultApi {
+			return .Ok(cached)
+		}
+		return LoadApiFromCandidates(CandidateLibraryPaths(""), true)
+	}
+	LoadApiFromCandidates(CandidateLibraryPaths(overridePath), false)
 }
 
 /// Explicitly loads the SQLite3 shared library from `path` and sets it as the default backend.
 pub fun LoadLibraryFrom(path: String) -> Unit ! SqliteError {
 	let api = try LoadApi(path)
+	AcquireApiLoadLock()
+	let old = unsafe gDefaultApi
 	unsafe {
 		gDefaultApi = .Some(api)
+	}
+	ReleaseApiLoadLock()
+	if let .Some(prev) = old {
+		DynClose(prev.handle)
 	}
 	.Ok(.())
 }
@@ -364,10 +397,13 @@ pub fun IsAvailable() -> Bool {
 
 /// Returns the library name/path that was loaded, or `""` if not loaded yet.
 pub fun LoadedLibraryPath() -> String {
-	match unsafe gDefaultApi {
+	AcquireApiLoadLock()
+	let path = match unsafe gDefaultApi {
 		.Some(api) => api.path
 		.None => ""
 	}
+	ReleaseApiLoadLock()
+	path
 }
 
 /// Returns the runtime SQLite3 library version string (e.g. `"3.46.1"`).
