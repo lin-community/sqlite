@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.os
 import std.testing
 
 // --- Offline Unit Tests (always run, no external SQLite DLL required) ---
@@ -126,6 +127,11 @@ fun TestLibraryPathResolution(t: ^testing.Test) {
 	let linux = ResolveLibraryCandidates("", "", "linux")
 	t.Equal(linux[0], "libsqlite3.so.0")
 	t.Equal(linux[1], "libsqlite3.so")
+
+	// Explicit override is an exact candidate with no env/default fallback.
+	let exact = CandidateLibraryPaths("C:\\custom\\sqlite3.dll")
+	t.Equal(exact.Len(), 1)
+	t.Equal(exact[0], "C:\\custom\\sqlite3.dll")
 }
 
 // --- End-to-End SQLite3 Tests (auto-run when sqlite3 shared library is available) ---
@@ -599,10 +605,39 @@ fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
 fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
 	if !IsAvailable() { return }
 	// A library that dlopens but lacks SQLite symbols must not stop candidate iteration:
-	// loading with it as the first override must fall through to the real system SQLite.
+	// an env candidate with missing symbols must fall through to the real system SQLite.
 	let bad = HostSystemLibraryPath()
-	match Database.OpenWithLibrary(":memory:", OPEN_DEFAULT, bad) {
-		.Ok(db) => {
+	let previousEnv = os.LookupEnv("LIN_SQLITE_LIB")
+	match os.SetEnv("LIN_SQLITE_LIB", bad) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SetEnv failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		match previousEnv {
+			.Some(v) => {
+				_ = os.SetEnv("LIN_SQLITE_LIB", v)
+			}
+			.None => {
+				_ = os.UnsetEnv("LIN_SQLITE_LIB")
+			}
+		}
+	}
+	// LoadLibraryFrom("") always opens a fresh handle and searches env/default
+	// candidates, so the symbol-less env candidate is skipped.
+	match LoadLibraryFrom("") {
+		.Ok(_) => {
+			t.Assert(LoadedLibraryPath() != bad)
+			t.Assert(LoadedLibraryPath().Len() > 0)
+			let db = match Database.OpenMemory() {
+				.Ok(d) => d
+				.Err(e) => {
+					t.Fail("OpenMemory after fallback failed: " + e.ToString())
+					return
+				}
+			}
 			defer {
 				_ = db.Close()
 			}
@@ -989,4 +1024,285 @@ fun TestSqliteStatementMetadataInvalidatesOnSchemaReprepare(t: ^testing.Test) {
 	t.Equal(finalizedRow.values.Len(), 0)
 	t.Equal(recreatedRow.columns.Len(), 2)
 	t.Assert(recreatedRow.ColumnIndex("z") == .Some(0))
+}
+
+@Test
+fun TestLoadLibraryFromMissingPathFailsCleanly(t: ^testing.Test) {
+	let missing = "__lin_sqlite_missing_library__.dylib"
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected LoadLibraryFrom to fail")
+		.Err(e) => {
+			t.Assert(e.code == ERR_LIBRARY_NOT_FOUND || e.code == ERR_SYMBOL_NOT_FOUND)
+			t.Assert(e.message.Contains(missing))
+			// Explicit non-empty paths must not fall back to env/default candidates.
+			t.Assert(e.message.Contains("(tried: " + missing + ")"))
+		}
+	}
+}
+
+@Test
+fun TestFailedExplicitLoadPreservesLoadedState(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let beforePath = LoadedLibraryPath()
+	let beforeVersion = match LibVersion() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("LibVersion failed: " + e.ToString())
+			return
+		}
+	}
+	let existingDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = existingDb.Close()
+	}
+	_ = existingDb.Exec("CREATE TABLE preserve_state (v INTEGER);")
+	_ = existingDb.Execute("INSERT INTO preserve_state (v) VALUES (?)", [.Integer(5)])
+
+	// Missing explicit path must fail without touching the active API/path.
+	let missing = "__lin_sqlite_missing_preserve__.dylib"
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected missing explicit LoadLibraryFrom to fail")
+		.Err(e) => {
+			t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+			t.Assert(e.message.Contains(missing))
+		}
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	match LoadApi(missing) {
+		.Ok(_) => t.Fail("expected missing explicit LoadApi to fail")
+		.Err(e) => t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+
+	// Symbol-less explicit library must close only its fresh handle and preserve state.
+	let bad = HostSystemLibraryPath()
+	match LoadLibraryFrom(bad) {
+		.Ok(_) => t.Fail("expected symbol-less explicit LoadLibraryFrom to fail")
+		.Err(e) => t.Equal(e.code, ERR_SYMBOL_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	match LoadApi(bad) {
+		.Ok(_) => t.Fail("expected symbol-less explicit LoadApi to fail")
+		.Err(e) => t.Equal(e.code, ERR_SYMBOL_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+
+	// Cached API and already-open database still work after all failed loads.
+	t.Assert(IsAvailable())
+	match LibVersion() {
+		.Ok(v) => t.Equal(v, beforeVersion)
+		.Err(e) => t.Fail("LibVersion after failed loads failed: " + e.ToString())
+	}
+	match existingDb.QueryOne("SELECT v FROM preserve_state", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 5)
+			.None => t.Fail("expected preserved row value")
+		}
+		_ => t.Fail("existing database unusable after failed explicit loads")
+	}
+}
+
+@Test
+fun TestOldApiCallableAfterLoadLibraryFromSwap(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let oldDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = oldDb.Close()
+	}
+	_ = oldDb.Exec("CREATE TABLE old_api_t (v INTEGER);")
+	_ = oldDb.Execute("INSERT INTO old_api_t (v) VALUES (?)", [.Integer(42)])
+
+	// Reloading the default retires the previous handle instead of dlclosing it,
+	// so databases bound to the old API table remain callable.
+	match LoadLibraryFrom("") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom empty failed: " + e.ToString())
+			return
+		}
+	}
+	match oldDb.QueryOne("SELECT v FROM old_api_t", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 42)
+			.None => t.Fail("expected old API row value")
+		}
+		_ => t.Fail("old API database broken after LoadLibraryFrom swap")
+	}
+	let newDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory after swap failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = newDb.Close()
+	}
+	match newDb.QueryOne("SELECT 43", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 43)
+			.None => t.Fail("expected new API row value")
+		}
+		_ => t.Fail("new API database broken after swap")
+	}
+}
+
+fun ConcurrentLoaderWorker(id: I64, wasAvailable: Bool, expectedPath: String, iters: I64) -> I64 {
+	var ok: I64 = 1
+	var j: I64 = 0
+	for j < iters {
+		let lane = id % 5
+		if lane == 0 {
+			match LoadApi("") {
+				.Ok(_) => {}
+				.Err(_) => {
+					if wasAvailable {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 1 {
+			if wasAvailable {
+				match LoadLibraryFrom("") {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = 0
+					}
+				}
+			} else {
+				match LoadLibraryFrom("") {
+					.Ok(_) => {
+						ok = 0
+					}
+					.Err(_) => {}
+				}
+			}
+		} else if lane == 2 {
+			if IsAvailable() != wasAvailable {
+				ok = 0
+			}
+		} else if lane == 3 {
+			if LoadedLibraryPath() != expectedPath {
+				ok = 0
+			}
+		} else {
+			match LoadLibraryFrom("__lin_sqlite_missing_concurrent__.dylib") {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(e) => {
+					if e.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		}
+		j += 1
+	}
+	ok
+}
+
+@Test
+fun TestConcurrentLoaderOperationsRaceSafe(t: ^testing.Test) {
+	let wasAvailable = IsAvailable()
+	let expectedPath = LoadedLibraryPath()
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		let id = i
+		let available = wasAvailable
+		let path = expectedPath
+		tasks.Push(spawn { ConcurrentLoaderWorker(id, available, path, 20) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Equal(tk.Join(), 1)
+	}
+	t.Equal(LoadedLibraryPath(), expectedPath)
+	t.Equal(IsAvailable(), wasAvailable)
+}
+
+@Test
+fun TestSqliteStatementMetadataInvalidatesAfterDoneWithoutReset(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE step_reprep (a INTEGER, b TEXT);")
+	_ = db.Execute("INSERT INTO step_reprep (a, b) VALUES (?, ?)", [.Integer(1), .Text("one")])
+
+	let stmt = match db.Prepare("SELECT * FROM step_reprep") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	t.Equal(stmt.ColumnCount(), 2)
+	t.Equal(stmt.ColumnName(0), "a")
+	t.Equal(stmt.ColumnName(1), "b")
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected initial Row")
+	}
+	let first = stmt.ReadRow()
+	t.Equal(first.columns.Len(), 2)
+	t.Equal(first.columns[1], "b")
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected initial Done")
+	}
+
+	// No explicit Reset: DONE resets the statement and clears executionStarted, so
+	// the next Step invalidates cached meta before SQLite auto-reprepares the schema.
+	_ = db.Exec("ALTER TABLE step_reprep ADD COLUMN c REAL;")
+	_ = db.Execute("UPDATE step_reprep SET c = ? WHERE a = ?", [.Float(4.5), .Integer(1)])
+	t.Equal(stmt.ColumnCount(), 2)
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after schema change without Reset")
+	}
+	let refreshed = stmt.ReadRow()
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(2), "c")
+	t.Equal(refreshed.columns.Len(), 3)
+	t.Equal(refreshed.columns[2], "c")
+	t.Assert(stmt.ColumnIndex("c") == .Some(2))
+	t.Assert(refreshed.ColumnIndex("c") == .Some(2))
+	match refreshed.GetByName("c") {
+		.Some(v) => t.Equal(v.ToString(), "4.5")
+		.None => t.Fail("expected refreshed column c")
+	}
+	// Previously materialized row keeps its metadata snapshot.
+	t.Equal(first.columns.Len(), 2)
+	t.Assert(first.ColumnIndex("c") == .None)
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done after refreshed row")
+	}
 }

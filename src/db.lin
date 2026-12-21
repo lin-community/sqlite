@@ -565,7 +565,14 @@ def Statement {
 		}
 		let rc = self.db.state.api.CallStep(h)
 		if rc == SQLITE_ROW { return .Ok(.Row) }
-		if rc == SQLITE_DONE { return .Ok(.Done) }
+		if rc == SQLITE_DONE {
+			self.state.executionStarted = false
+			// SQLite returns SQLITE_MISUSE if stepped again after DONE without a reset;
+			// reset to initial state (bindings preserved) so a direct next Step re-executes.
+			_ = self.db.state.api.CallReset(h)
+			return .Ok(.Done)
+		}
+		self.state.executionStarted = false
 		self.InvalidateMeta()
 		.Err(self.db.LastError(rc, self.state.sql))
 	}
