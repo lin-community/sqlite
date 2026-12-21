@@ -166,6 +166,11 @@ def Value {
 pub struct Row {
 	pub columns: List[String]
 	pub values: List[Value]
+	/// Internal cache of exact-name column indexes shared by rows from the same result set.
+	///
+	/// Public with an empty default so `Row{ columns: ...; values: ... }` literals remain
+	/// source-compatible; literals fall back to scanning `columns` for name lookups.
+	pub colIndex: Map[String, I64] = [:]
 }
 
 def Row {
@@ -188,18 +193,31 @@ def Row {
 		.Some(self.values[index])
 	}
 
-	/// Finds a column by name and returns its value, or `.None` if not present.
+	/// Looks up a column index by exact (case-sensitive) name, or `.None` if absent.
+	///
+	/// Uses the cached column-name index when available; literal-constructed rows fall
+	/// back to scanning `columns` in order. Duplicate names resolve to the first column.
 
-	pub fun GetByName(self, name: String) -> ?Value {
+	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		if self.colIndex.Len() > 0 { return self.colIndex.Get(name) }
 		var i: I64 = 0
 		for i < self.columns.Len() {
-			if self.columns[i] == name {
-				if i < self.values.Len() { return .Some(self.values[i]) }
-				return .None
-			}
+			if self.columns[i] == name { return .Some(i) }
 			i += 1
 		}
 		.None
+	}
+
+	/// Finds a column by exact (case-sensitive) name and returns its value, or `.None` if not present.
+
+	pub fun GetByName(self, name: String) -> ?Value {
+		match self.ColumnIndex(name) {
+			.Some(i) => {
+				if i < self.values.Len() { return .Some(self.values[i]) }
+				.None
+			}
+			.None => .None
+		}
 	}
 
 	/// Returns `true` if column `index` is out of bounds or `NULL`.

@@ -723,3 +723,270 @@ fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
 		_ => t.Fail("expected query result after LoadLibraryFrom(\"\")")
 	}
 }
+
+@Test
+fun TestSqliteStatementColumnMetadataCacheAndRowLookup(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE cache_t (id INTEGER, Name TEXT, score REAL);")
+	_ = db.Execute("INSERT INTO cache_t (id, Name, score) VALUES (?, ?, ?)", [.Integer(1), .Text("a"), .Float(1.5)])
+	_ = db.Execute("INSERT INTO cache_t (id, Name, score) VALUES (?, ?, ?)", [.Integer(2), .Text("b"), .Float(2.5)])
+
+	let stmt = match db.Prepare("SELECT id, Name, score FROM cache_t ORDER BY id") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	// Metadata resolved before stepping.
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(0), "id")
+	t.Equal(stmt.ColumnName(1), "Name")
+	t.Equal(stmt.ColumnName(2), "score")
+	t.Equal(stmt.ColumnName(-1), "")
+	t.Equal(stmt.ColumnName(99), "")
+	t.Assert(stmt.ColumnIndex("Name") == .Some(1))
+	t.Assert(stmt.ColumnIndex("name") == .None)
+	t.Assert(stmt.ColumnIndex("missing") == .None)
+
+	// Row 1: cached names and indices are shared across columns/rows.
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row 1")
+	}
+	let row1 = stmt.ReadRow()
+	t.Equal(row1.columns.Len(), 3)
+	t.Equal(row1.columns[0], "id")
+	t.Equal(row1.columns[1], "Name")
+	t.Equal(row1.columns[2], "score")
+	t.Assert(row1.ColumnIndex("Name") == .Some(1))
+	t.Assert(row1.ColumnIndex("name") == .None)
+	match row1.GetByName("Name") {
+		.Some(v) => t.Equal(v.ToString(), "a")
+		.None => t.Fail("expected Name column")
+	}
+	match row1.GetByName("name") {
+		.Some(_) => t.Fail("GetByName must stay case-sensitive")
+		.None => {}
+	}
+
+	// Row 2 reuses the cached metadata without refetching names.
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row 2")
+	}
+	let row2 = stmt.ReadRow()
+	t.Equal(row2.columns.Len(), 3)
+	t.Equal(row2.columns[1], "Name")
+	t.Assert(row2.ColumnIndex("score") == .Some(2))
+	match row2.GetByName("Name") {
+		.Some(v) => t.Equal(v.ToString(), "b")
+		.None => t.Fail("expected second Name value")
+	}
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done after Row 2")
+	}
+
+	// Reset + reuse keeps cached names/indices valid.
+	match stmt.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset failed: " + e.ToString())
+	}
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(1), "Name")
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after reset")
+	}
+	let reused = stmt.ReadRow()
+	t.Equal(reused.columns.Len(), 3)
+	t.Assert(reused.ColumnIndex("id") == .Some(0))
+	match reused.GetByName("score") {
+		.Some(v) => t.Equal(v.ToString(), "1.5")
+		.None => t.Fail("expected score after reset")
+	}
+
+	// Duplicate column names: first occurrence wins, matching the old linear scan.
+	let dup = match db.Prepare("SELECT 10 AS x, 20 AS x") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare duplicate failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = dup.Finalize()
+	}
+	match dup.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected duplicate row")
+	}
+	let dupRow = dup.ReadRow()
+	t.Assert(dupRow.ColumnIndex("x") == .Some(0))
+	t.Assert(dup.ColumnIndex("x") == .Some(0))
+	match dupRow.GetByName("x") {
+		.Some(v) => t.Equal(v.ToString(), "10")
+		.None => t.Fail("expected first duplicate column")
+	}
+
+	// Statements with no result columns cache an empty metadata snapshot.
+	let insStmt = match db.Prepare("INSERT INTO cache_t (id, Name, score) VALUES (?, ?, ?)") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare INSERT failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = insStmt.Finalize()
+	}
+	t.Equal(insStmt.ColumnCount(), 0)
+	t.Equal(insStmt.ColumnName(0), "")
+	t.Assert(insStmt.ColumnIndex("id") == .None)
+
+	// Literal-constructed rows still work and fall back to scanning columns.
+	let literalRow = Row{ columns: ["A", "b"]; values: [.Integer(1), .Text("z")] }
+	t.Assert(literalRow.ColumnIndex("A") == .Some(0))
+	t.Assert(literalRow.ColumnIndex("a") == .None)
+	match literalRow.GetByName("b") {
+		.Some(v) => t.Equal(v.ToString(), "z")
+		.None => t.Fail("expected literal row column")
+	}
+}
+
+@Test
+fun TestSqliteStatementMetadataInvalidatesOnSchemaReprepare(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE dyn (a INTEGER, b TEXT);")
+	_ = db.Execute("INSERT INTO dyn (a, b) VALUES (?, ?)", [.Integer(1), .Text("one")])
+
+	let stmt = match db.Prepare("SELECT * FROM dyn") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	t.Equal(stmt.ColumnCount(), 2)
+	t.Equal(stmt.ColumnName(0), "a")
+	t.Equal(stmt.ColumnName(1), "b")
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected initial Row")
+	}
+	let oldRow = stmt.ReadRow()
+	t.Equal(oldRow.columns.Len(), 2)
+	t.Equal(oldRow.columns[1], "b")
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done")
+	}
+
+	// Schema change adds a column; prepare_v2 auto-reprepares on the next step.
+	_ = db.Exec("ALTER TABLE dyn ADD COLUMN c REAL;")
+	_ = db.Execute("UPDATE dyn SET c = ? WHERE a = ?", [.Float(2.5), .Integer(1)])
+	match stmt.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset failed: " + e.ToString())
+	}
+	// Force a pre-step metadata load; the first step of the new execution must
+	// still refresh metadata after SQLite reprepares the statement.
+	_ = stmt.ColumnName(0)
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after schema change")
+	}
+	let newRow = stmt.ReadRow()
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(0), "a")
+	t.Equal(stmt.ColumnName(1), "b")
+	t.Equal(stmt.ColumnName(2), "c")
+	t.Equal(newRow.columns.Len(), 3)
+	t.Equal(newRow.columns[2], "c")
+	t.Assert(stmt.ColumnIndex("c") == .Some(2))
+	t.Assert(newRow.ColumnIndex("c") == .Some(2))
+	match newRow.GetByName("c") {
+		.Some(v) => t.Equal(v.ToString(), "2.5")
+		.None => t.Fail("expected new column c")
+	}
+	// The previously materialized row keeps its original metadata snapshot.
+	t.Equal(oldRow.columns.Len(), 2)
+	t.Equal(oldRow.columns[1], "b")
+	t.Assert(oldRow.ColumnIndex("c") == .None)
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done after updated row")
+	}
+
+	// Drop + recreate with different column names: cached metadata must not go stale.
+	_ = db.Exec("DROP TABLE dyn;")
+	_ = db.Exec("CREATE TABLE dyn (z TEXT, y INTEGER);")
+	_ = db.Execute("INSERT INTO dyn (z, y) VALUES (?, ?)", [.Text("renamed"), .Integer(9)])
+	match stmt.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset after recreate failed: " + e.ToString())
+	}
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after table recreate")
+	}
+	let recreatedRow = stmt.ReadRow()
+	t.Equal(stmt.ColumnCount(), 2)
+	t.Equal(stmt.ColumnName(0), "z")
+	t.Equal(stmt.ColumnName(1), "y")
+	t.Equal(recreatedRow.columns.Len(), 2)
+	t.Equal(recreatedRow.columns[0], "z")
+	t.Assert(stmt.ColumnIndex("a") == .None)
+	t.Assert(stmt.ColumnIndex("z") == .Some(0))
+	match recreatedRow.GetByName("z") {
+		.Some(v) => t.Equal(v.ToString(), "renamed")
+		.None => t.Fail("expected renamed column z")
+	}
+
+	// Finalize clears statement metadata while existing rows keep their snapshot.
+	match stmt.Finalize() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Finalize failed: " + e.ToString())
+	}
+	t.Equal(stmt.ColumnCount(), 0)
+	t.Equal(stmt.ColumnName(0), "")
+	t.Assert(stmt.ColumnIndex("z") == .None)
+	let finalizedRow = stmt.ReadRow()
+	t.Equal(finalizedRow.columns.Len(), 0)
+	t.Equal(finalizedRow.values.Len(), 0)
+	t.Equal(recreatedRow.columns.Len(), 2)
+	t.Assert(recreatedRow.ColumnIndex("z") == .Some(0))
+}

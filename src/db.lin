@@ -13,6 +13,11 @@ struct DbState {
 struct StmtState {
 	handle: ?*ffi.CVoid
 	sql: String
+	metaLoaded: Bool
+	executionStarted: Bool
+	columnCount: I32
+	columns: List[String]
+	colIndex: Map[String, I64]
 }
 
 /// An open SQLite3 database connection handle.
@@ -190,7 +195,18 @@ def Database {
 		if let .None = rawStmt {
 			return .Err(SqliteError.WithContext(SQLITE_ERROR, SQLITE_ERROR, "empty or comment-only SQL statement", sql))
 		}
-		.Ok(Statement{ db: self; state: box StmtState{ handle: rawStmt; sql: sql } })
+		.Ok(Statement{
+			db: self
+			state: box StmtState{
+				handle: rawStmt
+				sql: sql
+				metaLoaded: false
+				executionStarted: false
+				columnCount: 0
+				columns: []
+				colIndex: [:]
+			}
+		})
 	}
 
 	/// Prepares, binds `params` positionally (1-based), steps to completion, finalizes,
@@ -332,6 +348,51 @@ def Database {
 }
 
 def Statement {
+	/// Drops cached column metadata so the next metadata access refetches it.
+	///
+	/// Never mutates previously returned lists/maps: rows keep their own snapshot.
+	fun InvalidateMeta(self) {
+		self.state.metaLoaded = false
+		self.state.columnCount = 0
+		self.state.columns = []
+		self.state.colIndex = [:]
+	}
+
+	/// Resolves the column count, column names, and exact-name column index map once
+	/// per statement execution, avoiding per-row `sqlite3_column_name` FFI calls.
+	fun EnsureMeta(self) {
+		if self.state.metaLoaded { return }
+		self.state.metaLoaded = true
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => {
+				self.state.columnCount = 0
+				self.state.columns = []
+				self.state.colIndex = [:]
+				return
+			}
+		}
+		let count = self.db.state.api.CallColumnCount(h)
+		let cols: List[String] = List[String].WithCapacity(count as I64)
+		let idx: Map[String, I64] = [:]
+		var i: I32 = 0
+		for i < count {
+			let name = match self.db.state.api.CallColumnName(h, i) {
+				.Some(ptr) => unsafe ffi.StringFromC(ptr)
+				.None => ""
+			}
+			cols.Push(name)
+			// First occurrence wins, matching the linear scan order of Row.GetByName.
+			if !idx.Has(name) {
+				idx.Set(name, i as I64)
+			}
+			i += 1
+		}
+		self.state.columnCount = count
+		self.state.columns = cols
+		self.state.colIndex = idx
+	}
+
 	/// Returns `true` if this statement has already been finalized.
 	pub fun IsFinalized(self) -> Bool {
 		match self.state.handle {
@@ -496,9 +557,16 @@ def Statement {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot step a finalized statement"))
 		}
+		if !self.state.executionStarted {
+			self.state.executionStarted = true
+			// The first step of an execution may auto-reprepare the statement after
+			// a schema change, so discard metadata cached before this step.
+			self.InvalidateMeta()
+		}
 		let rc = self.db.state.api.CallStep(h)
 		if rc == SQLITE_ROW { return .Ok(.Row) }
 		if rc == SQLITE_DONE { return .Ok(.Done) }
+		self.InvalidateMeta()
 		.Err(self.db.LastError(rc, self.state.sql))
 	}
 
@@ -510,6 +578,8 @@ def Statement {
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot reset a finalized statement"))
 		}
 		let rc = self.db.state.api.CallReset(h)
+		self.state.executionStarted = false
+		self.InvalidateMeta()
 		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
 		.Ok(.())
 	}
@@ -534,6 +604,8 @@ def Statement {
 			.Some(h) => {
 				let rc = self.db.state.api.CallFinalize(h)
 				self.state.handle = .None
+				self.state.executionStarted = false
+				self.InvalidateMeta()
 				if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
 				.Ok(.())
 			}
@@ -545,7 +617,10 @@ def Statement {
 
 	pub fun ColumnCount(self) -> I32 {
 		match self.state.handle {
-			.Some(h) => self.db.state.api.CallColumnCount(h)
+			.Some(_) => {
+				self.EnsureMeta()
+				self.state.columnCount
+			}
 			.None => 0
 		}
 	}
@@ -572,13 +647,25 @@ def Statement {
 
 	pub fun ColumnName(self, col: I32) -> String {
 		match self.state.handle {
-			.Some(h) => {
-				match self.db.state.api.CallColumnName(h, col) {
-					.Some(ptr) => unsafe ffi.StringFromC(ptr)
-					.None => ""
-				}
+			.Some(_) => {
+				self.EnsureMeta()
+				if col < 0 || col as I64 >= self.state.columns.Len() { return "" }
+				self.state.columns[col as I64]
 			}
 			.None => ""
+		}
+	}
+
+	/// Returns the 0-based index of the column named `name` (exact, case-sensitive
+	/// match consistent with `Row.GetByName`), or `.None` if not present.
+
+	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		match self.state.handle {
+			.Some(_) => {
+				self.EnsureMeta()
+				self.state.colIndex.Get(name)
+			}
+			.None => .None
 		}
 	}
 
@@ -667,15 +754,22 @@ def Statement {
 	/// Materializes all columns of the current row into a `Row`.
 
 	pub fun ReadRow(self) -> Row {
-		let count = self.ColumnCount()
-		let cols: List[String] = []
-		let vals: List[Value] = []
-		var i: I32 = 0
-		for i < count {
-			cols.Push(self.ColumnName(i))
-			vals.Push(self.ColumnValue(i))
+		match self.state.handle {
+			.Some(_) => {}
+			.None => {
+				let emptyCols: List[String] = []
+				let emptyVals: List[Value] = []
+				return Row{ columns: emptyCols; values: emptyVals }
+			}
+		}
+		self.EnsureMeta()
+		let cols = self.state.columns
+		let vals: List[Value] = List[Value].WithCapacity(cols.Len())
+		var i: I64 = 0
+		for i < cols.Len() {
+			vals.Push(self.ColumnValue(i as I32))
 			i += 1
 		}
-		Row{ columns: cols; values: vals }
+		Row{ columns: cols; values: vals; colIndex: self.state.colIndex }
 	}
 }
