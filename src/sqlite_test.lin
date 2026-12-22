@@ -144,7 +144,6 @@ fun TestSqliteEndToEndCrudAndTypes(t: ^testing.Test) {
 	}
 
 	let db = match Database.OpenMemory() {
-
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("OpenMemory failed: " + e.ToString())
@@ -295,7 +294,6 @@ fun TestSqliteNamedParamsAndQueryHelpers(t: ^testing.Test) {
 	if !IsAvailable() { return }
 
 	let db = match Database.OpenMemory() {
-
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("OpenMemory failed: " + e.ToString())
@@ -384,7 +382,6 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 	if !IsAvailable() { return }
 
 	let db = match Database.OpenMemory() {
-
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("OpenMemory failed: " + e.ToString())
@@ -502,7 +499,6 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 	}
 
 	let finStmt = match db.Prepare("SELECT 1") {
-
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("Prepare SELECT 1 failed: " + e.ToString())

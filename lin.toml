@@ -1,6 +1,7 @@
 [package]
 name = "sqlite"
-version = "0.1.0"
+version = "0.1.1"
+lin = ">=0.20.0"
 entry = "src"
 description = "SQLite3 FFI bindings for Lin via std.ffi dynamic loading with prepared statements, typed bindings, and transactions."
 description_zh = "基于 std.ffi 动态加载的 Lin 语言 SQLite3 绑定库，支持预处理语句、类型化绑定与事务。"
