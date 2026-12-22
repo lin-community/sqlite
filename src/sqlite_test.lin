@@ -1306,3 +1306,99 @@ fun TestSqliteStatementMetadataInvalidatesAfterDoneWithoutReset(t: ^testing.Test
 		_ => t.Fail("expected Done after refreshed row")
 	}
 }
+
+@Test
+fun TestInteriorNulAndEmptyStatementBoundaries(t: ^testing.Test) {
+	// Paths containing interior NUL bytes are rejected before reaching the C ABI;
+	// they must never silently truncate to a different library path.
+	match LoadLibraryFrom("libsqlite3\0.dylib") {
+		.Ok(_) => t.Fail("expected interior NUL library path to fail")
+		.Err(e) => t.Assert(e.code == ERR_LIBRARY_NOT_FOUND || e.code == ERR_SYMBOL_NOT_FOUND)
+	}
+
+	if !IsAvailable() { return }
+
+	match Database.OpenWithFlags("sqlite\0.db", OPEN_DEFAULT) {
+		.Ok(d) => {
+			_ = d.Close()
+			t.Fail("expected interior NUL database path to fail")
+		}
+		.Err(e) => {
+			t.Equal(e.code, ERR_INVALID_PARAMETER)
+			t.Assert(e.message.Contains("NUL"))
+		}
+	}
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	// SQL text with an interior NUL must be rejected instead of truncated/executed.
+	match db.Exec("SELECT 1;\0DROP TABLE missing") {
+		.Ok(_) => t.Fail("expected interior NUL SQL to fail")
+		.Err(e) => {
+			t.Equal(e.code, ERR_INVALID_PARAMETER)
+			t.Assert(e.message.Contains("NUL"))
+		}
+	}
+	match db.Prepare("SELECT 1\0") {
+		.Ok(s) => {
+			_ = s.Finalize()
+			t.Fail("expected interior NUL prepared SQL to fail")
+		}
+		.Err(e) => {
+			t.Equal(e.code, ERR_INVALID_PARAMETER)
+			t.Assert(e.message.Contains("NUL"))
+		}
+	}
+
+	// Empty and comment-only SQL are structured errors, not crashes.
+	match db.Prepare("") {
+		.Ok(s) => {
+			_ = s.Finalize()
+			t.Fail("expected empty SQL to fail")
+		}
+		.Err(e) => t.Equal(e.code, SQLITE_ERROR)
+	}
+	match db.Prepare("  -- comment only") {
+		.Ok(s) => {
+			_ = s.Finalize()
+			t.Fail("expected comment-only SQL to fail")
+		}
+		.Err(e) => t.Equal(e.code, SQLITE_ERROR)
+	}
+
+	// Named bind lookups with interior NUL resolve to "not found" (0), and BindNamed
+	// maps that to ERR_INVALID_PARAMETER instead of binding a truncated name.
+	let stmt = match db.Prepare("SELECT :name") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare named failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+	t.Equal(stmt.BindParameterCount(), 1)
+	t.Equal(stmt.BindParameterIndex(":name\0junk"), 0)
+	match stmt.BindNamed(":name\0junk", .Text("x")) {
+		.Ok(_) => t.Fail("expected NUL bind name to be rejected")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_PARAMETER)
+	}
+	match stmt.BindNamed(":name", .Text("")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("empty text bind failed: " + e.ToString())
+	}
+	match stmt.BindNamed(":name", .Blob(List[U8].WithCapacity(0))) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("empty blob bind failed: " + e.ToString())
+	}
+}

@@ -1,6 +1,8 @@
 //! High-level SQLite3 `Database` and `Statement` wrappers.
 
-import std.ffi
+import core.ffi
+import std.alloc
+import std.ffi as sffi
 
 // SQLITE_TRANSIENT tells SQLite to make its own private copy of text/blob data immediately.
 const SQLITE_TRANSIENT: ISize = -1
@@ -79,9 +81,12 @@ def Database {
 
 	pub fun OpenWithLibrary(path: String, flags: I32, libPath: String) -> Database ! SqliteError {
 		let api = try LoadApi(libPath)
-		let cpath = unsafe ffi.ToCString(path)
+		let cpath = match unsafe sffi.ToCString(path) {
+			.Some(p) => p
+			.None => return .Err(SqliteError.New(ERR_INVALID_PARAMETER, "path contains an interior NUL byte"))
+		}
 		defer {
-			unsafe ffi.Free(cpath as *ffi.CVoid)
+			unsafe alloc.Free(cpath)
 		}
 
 		var rawDb: ?*ffi.CVoid = .None
@@ -92,7 +97,7 @@ def Database {
 			var ext = rc
 			if let .Some(h) = rawDb {
 				if let .Some(mp) = api.CallErrmsg(h) {
-					msg = unsafe ffi.StringFromC(mp)
+					msg = unsafe sffi.StringFromC(mp)
 				}
 				ext = api.CallExtendedErrcode(h)
 				_ = api.CallCloseV2(h)
@@ -118,7 +123,7 @@ def Database {
 		match self.state.handle {
 			.Some(h) => {
 				let msg = match self.state.api.CallErrmsg(h) {
-					.Some(mp) => unsafe ffi.StringFromC(mp)
+					.Some(mp) => unsafe sffi.StringFromC(mp)
 					.None => ResultCodeName(code)
 				}
 				let ext = self.state.api.CallExtendedErrcode(h)
@@ -149,9 +154,12 @@ def Database {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot exec on a closed database"))
 		}
-		let csql = unsafe ffi.ToCString(sql)
+		let csql = match unsafe sffi.ToCString(sql) {
+			.Some(p) => p
+			.None => return .Err(SqliteError.New(ERR_INVALID_PARAMETER, "SQL contains an interior NUL byte"))
+		}
 		defer {
-			unsafe ffi.Free(csql as *ffi.CVoid)
+			unsafe alloc.Free(csql)
 		}
 
 		var errPtr: ?*U8 = .None
@@ -162,10 +170,10 @@ def Database {
 		if rc != SQLITE_OK {
 			var msg = ResultCodeName(rc)
 			if let .Some(ep) = errPtr {
-				msg = unsafe ffi.StringFromC(ep)
+				msg = unsafe sffi.StringFromC(ep)
 				self.state.api.CallFree(ep as *ffi.CVoid)
 			} else if let .Some(mp) = self.state.api.CallErrmsg(h) {
-				msg = unsafe ffi.StringFromC(mp)
+				msg = unsafe sffi.StringFromC(mp)
 			}
 			let ext = self.state.api.CallExtendedErrcode(h)
 			return .Err(SqliteError.WithContext(rc, ext, msg, sql))
@@ -183,9 +191,12 @@ def Database {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot prepare on a closed database"))
 		}
-		let csql = unsafe ffi.ToCString(sql)
+		let csql = match unsafe sffi.ToCString(sql) {
+			.Some(p) => p
+			.None => return .Err(SqliteError.New(ERR_INVALID_PARAMETER, "SQL contains an interior NUL byte"))
+		}
 		defer {
-			unsafe ffi.Free(csql as *ffi.CVoid)
+			unsafe alloc.Free(csql)
 		}
 
 		var rawStmt: ?*ffi.CVoid = .None
@@ -378,7 +389,7 @@ def Statement {
 		var i: I32 = 0
 		for i < count {
 			let name = match self.db.state.api.CallColumnName(h, i) {
-				.Some(ptr) => unsafe ffi.StringFromC(ptr)
+				.Some(ptr) => unsafe sffi.StringFromC(ptr)
 				.None => ""
 			}
 			cols.Push(name)
@@ -415,9 +426,12 @@ def Statement {
 	pub fun BindParameterIndex(self, name: String) -> I32 {
 		match self.state.handle {
 			.Some(h) => {
-				let cname = unsafe ffi.ToCString(name)
+				let cname = match unsafe sffi.ToCString(name) {
+					.Some(p) => p
+					.None => return 0
+				}
 				defer {
-					unsafe ffi.Free(cname as *ffi.CVoid)
+					unsafe alloc.Free(cname)
 				}
 				self.db.state.api.CallBindParameterIndex(h, cname)
 			}
@@ -712,7 +726,7 @@ def Statement {
 				let n = self.db.state.api.CallColumnBytes(h, col)
 				if n <= 0 { return "" }
 				match ptrOpt {
-					.Some(ptr) => unsafe ffi.StringFromBytes(ptr, n as I64)
+					.Some(ptr) => unsafe sffi.StringFromBytes(ptr, n as I64)
 					.None => ""
 				}
 			}

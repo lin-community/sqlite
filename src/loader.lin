@@ -1,6 +1,8 @@
 //! Cross-platform dynamic loader (`LoadLibraryA` / `dlopen`) and SQLite3 C API vtable.
 
-import std.ffi
+import core.ffi
+import std.alloc
+import std.ffi as sffi
 import std.os
 
 // --- Platform Dynamic Library Primitives ---
@@ -31,18 +33,24 @@ fun unix_dlclose(handle: *ffi.CVoid) -> I32
 
 @When(BuildTarget.OS == .Windows)
 fun DynOpen(path: String) -> ?*ffi.CVoid {
-	let cpath = unsafe ffi.ToCString(path)
+	let cpath = match unsafe sffi.ToCString(path) {
+		.Some(p) => p
+		.None => return .None
+	}
 	defer {
-		unsafe ffi.Free(cpath as *ffi.CVoid)
+		unsafe alloc.Free(cpath)
 	}
 	unsafe win_load_library(cpath)
 }
 
 @When(BuildTarget.IS_UNIX)
 fun DynOpen(path: String) -> ?*ffi.CVoid {
-	let cpath = unsafe ffi.ToCString(path)
+	let cpath = match unsafe sffi.ToCString(path) {
+		.Some(p) => p
+		.None => return .None
+	}
 	defer {
-		unsafe ffi.Free(cpath as *ffi.CVoid)
+		unsafe alloc.Free(cpath)
 	}
 	// RTLD_LAZY = 1 across Linux, macOS, and FreeBSD.
 	unsafe unix_dlopen(cpath, 1)
@@ -56,18 +64,24 @@ fun DynOpen(path: String) -> ?*ffi.CVoid {
 
 @When(BuildTarget.OS == .Windows)
 fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
-	let cname = unsafe ffi.ToCString(name)
+	let cname = match unsafe sffi.ToCString(name) {
+		.Some(p) => p
+		.None => return .None
+	}
 	defer {
-		unsafe ffi.Free(cname as *ffi.CVoid)
+		unsafe alloc.Free(cname)
 	}
 	unsafe win_get_proc_address(handle, cname)
 }
 
 @When(BuildTarget.IS_UNIX)
 fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
-	let cname = unsafe ffi.ToCString(name)
+	let cname = match unsafe sffi.ToCString(name) {
+		.Some(p) => p
+		.None => return .None
+	}
 	defer {
-		unsafe ffi.Free(cname as *ffi.CVoid)
+		unsafe alloc.Free(cname)
 	}
 	unsafe unix_dlsym(handle, cname)
 }
@@ -456,7 +470,7 @@ pub fun LibVersion() -> String ! SqliteError {
 	let f = api.libversion
 	let p = unsafe f.Call()
 	match p {
-		.Some(ptr) => .Ok(unsafe ffi.StringFromC(ptr))
+		.Some(ptr) => .Ok(unsafe sffi.StringFromC(ptr))
 		.None => .Ok("")
 	}
 }

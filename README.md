@@ -1,14 +1,14 @@
 # sqlite
 
-SQLite3 FFI bindings for [Lin](https://github.com/linlang-dev/lin) built on `std.ffi` runtime dynamic loading (`LoadLibraryA` on Windows, `dlopen` on Linux/macOS/Unix).
+SQLite3 FFI bindings for [Lin](https://github.com/linlang-dev/lin) built on `core.ffi` + `std.ffi` runtime dynamic loading (`LoadLibraryA` on Windows, `dlopen` on Linux/macOS/Unix).
 
-基于 `std.ffi` 运行时动态加载的 Lin 语言 SQLite3 绑定库（Windows 使用 `LoadLibraryA`，Linux/macOS/Unix 使用 `dlopen`）。
+基于 `core.ffi` + `std.ffi` 运行时动态加载的 Lin 语言 SQLite3 绑定库（Windows 使用 `LoadLibraryA`，Linux/macOS/Unix 使用 `dlopen`）。
 
 ---
 
 ## Features / 特性
 
-- **Zero C toolchain required / 零 C 工具链依赖**：Dynamically loads the system SQLite3 shared library at runtime via `std.ffi` (`CFunc`, `ToCString`, `StringFromC`, `StringFromBytes`). Automatically calls `sqlite3_initialize()` for compatibility with `SQLITE_OMIT_AUTOINIT` builds (such as Windows Python / AWS CLI).
+- **Zero C toolchain required / 零 C 工具链依赖**：Dynamically loads the system SQLite3 shared library at runtime via `core.ffi` (`CFunc`, `CVoid`) and `std.ffi` (`ToCString`, `StringFromC`, `StringFromBytes`). Automatically calls `sqlite3_initialize()` for compatibility with `SQLITE_OMIT_AUTOINIT` builds (such as Windows Python / AWS CLI).
 - **Database lifecycle / 数据库管理**：`Database.Open`, `Database.OpenMemory` (`:memory:`), `Database.OpenWithFlags` (`OPEN_READONLY`, `OPEN_READWRITE`, `OPEN_CREATE`, `OPEN_URI`, `OPEN_MEMORY`, etc.), `Database.OpenWithLibrary`, `Close`, `SetBusyTimeout`, `Changes`, `LastInsertRowId`.
 - **Direct & parameterized execution / 直接执行与参数化查询**：`Exec`, `Execute`, `Query`, `QueryOne`.
 - **Prepared statements / 预处理语句**：`Prepare`, `BindNull`, `BindInt`, `BindI64`, `BindF64`, `BindText`, `BindBlob`, `BindValue`, `BindAll`, `BindNamed`, `Step`, `Reset`, `ClearBindings`, `Finalize`.
@@ -114,7 +114,7 @@ fun Main() -> Unit ! sqlite.SqliteError {
 
 ## Transactions & Loader / 事务与加载器
 
-`Transaction[T]` and `Database.WithTransaction` roll back automatically if `COMMIT` fails (for example deferred foreign-key or busy errors), leaving the connection outside any open transaction. `LoadApi` tries all candidate libraries when an opened library lacks required SQLite symbols, lazy default loading is synchronized, and `LoadLibraryFrom` closes the previously loaded handle.
+`Transaction[T]` and `Database.WithTransaction` roll back automatically if `COMMIT` fails (for example deferred foreign-key or busy errors), leaving the connection outside any open transaction. `LoadApi` tries all candidate libraries when an opened library lacks required SQLite symbols and lazy default loading is synchronized. `LoadLibraryFrom` installs a fresh handle and retires (never `dlclose`s) the previous one so existing databases stay callable. Strings passed to the C ABI (SQL, paths, parameter names) with an interior NUL byte are rejected with structured errors instead of being truncated.
 
 ## Development & Testing / 开发与测试
 
