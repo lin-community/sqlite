@@ -154,10 +154,10 @@ def Value {
 	pub fun ToString(self) -> String {
 		match self {
 			.Null => "NULL"
-			.Integer(v) => I64ToString(v)
+			.Integer(v) => v.ToString()
 			.Float(v) => "${v}"
 			.Text(s) => s
-			.Blob(b) => "<blob:" + I64ToString(b.Len()) + " bytes>"
+			.Blob(b) => "<blob:" + b.Len().ToString() + " bytes>"
 		}
 	}
 }
