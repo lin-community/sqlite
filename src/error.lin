@@ -152,9 +152,9 @@ def SqliteError {
 
 	pub fun ToString(self) -> String {
 		let name = ResultCodeName(self.code)
-		var out = name + "(" + I64ToString(self.code as I64)
+		var out = name + "(" + (self.code as I64).ToString()
 		if self.extendedCode != self.code {
-			out = out + "/" + I64ToString(self.extendedCode as I64)
+			out = out + "/" + (self.extendedCode as I64).ToString()
 		}
 		out = out + "): " + self.message
 		if self.sql != "" {

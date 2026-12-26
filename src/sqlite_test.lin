@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.os
 import std.testing
 
 // --- Offline Unit Tests (always run, no external SQLite DLL required) ---
@@ -126,6 +127,11 @@ fun TestLibraryPathResolution(t: ^testing.Test) {
 	let linux = ResolveLibraryCandidates("", "", "linux")
 	t.Equal(linux[0], "libsqlite3.so.0")
 	t.Equal(linux[1], "libsqlite3.so")
+
+	// Explicit override is an exact candidate with no env/default fallback.
+	let exact = CandidateLibraryPaths("C:\\custom\\sqlite3.dll")
+	t.Equal(exact.Len(), 1)
+	t.Equal(exact[0], "C:\\custom\\sqlite3.dll")
 }
 
 // --- End-to-End SQLite3 Tests (auto-run when sqlite3 shared library is available) ---
@@ -525,5 +531,874 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 	match db.Exec("SELECT 1") {
 		.Ok(_) => t.Fail("expected ERR_DATABASE_CLOSED")
 		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+}
+
+@Test
+fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("PRAGMA foreign_keys = ON;")
+	_ = db.Exec("CREATE TABLE parent (id INTEGER PRIMARY KEY);")
+	_ = db.Exec("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);")
+
+	// Transaction must roll back when COMMIT fails due to a deferred FK violation,
+	// leaving the connection outside any active transaction.
+	let txRes = Transaction[I64](db, (tx) => {
+		_ = try tx.Execute("INSERT INTO child (id, pid) VALUES (?, ?)", [.Integer(1), .Integer(999)])
+		.Ok(1)
+	})
+	match txRes {
+		.Ok(_) => t.Fail("expected deferred FK commit failure")
+		.Err(e) => t.Assert(e.IsConstraint())
+	}
+	t.Assert(!db.InTransaction())
+	match db.QueryOne("SELECT COUNT(*) FROM child", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 0)
+			.None => t.Fail("expected COUNT(*) integer")
+		}
+		_ => t.Fail("expected child table to be rolled back")
+	}
+
+	// WithTransaction must have the same rollback-on-commit-failure guarantee.
+	let withRes = db.WithTransaction((tx) => {
+		_ = try tx.Execute("INSERT INTO child (id, pid) VALUES (?, ?)", [.Integer(2), .Integer(999)])
+		.Ok(.())
+	})
+	match withRes {
+		.Ok(_) => t.Fail("expected deferred FK commit failure from WithTransaction")
+		.Err(e) => t.Assert(e.IsConstraint())
+	}
+	t.Assert(!db.InTransaction())
+	match db.QueryOne("SELECT COUNT(*) FROM child", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 0)
+			.None => t.Fail("expected COUNT(*) integer")
+		}
+		_ => t.Fail("expected child table to be rolled back")
+	}
+
+	// A valid transaction after the failed commits must still work.
+	match Transaction[I64](db, (tx) => {
+		_ = try tx.Execute("INSERT INTO parent (id) VALUES (?)", [.Integer(7)])
+		.Ok(1)
+	}) {
+		.Ok(v) => t.Equal(v, 1)
+		.Err(e) => t.Fail("subsequent valid transaction failed: " + e.ToString())
+	}
+	t.Assert(!db.InTransaction())
+}
+
+@Test
+fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	// A library that dlopens but lacks SQLite symbols must not stop candidate iteration:
+	// an env candidate with missing symbols must fall through to the real system SQLite.
+	let bad = HostSystemLibraryPath()
+	let previousEnv = os.LookupEnv("LIN_SQLITE_LIB")
+	match os.SetEnv("LIN_SQLITE_LIB", bad) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SetEnv failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		match previousEnv {
+			.Some(v) => {
+				_ = os.SetEnv("LIN_SQLITE_LIB", v)
+			}
+			.None => {
+				_ = os.UnsetEnv("LIN_SQLITE_LIB")
+			}
+		}
+	}
+	// LoadLibraryFrom("") always opens a fresh handle and searches env/default
+	// candidates, so the symbol-less env candidate is skipped.
+	match LoadLibraryFrom("") {
+		.Ok(_) => {
+			t.Assert(LoadedLibraryPath() != bad)
+			t.Assert(LoadedLibraryPath().Len() > 0)
+			let db = match Database.OpenMemory() {
+				.Ok(d) => d
+				.Err(e) => {
+					t.Fail("OpenMemory after fallback failed: " + e.ToString())
+					return
+				}
+			}
+			defer {
+				_ = db.Close()
+			}
+			match db.QueryOne("SELECT 1 + 1", []) {
+				.Ok(.Some(row)) => match row.GetInt(0) {
+					.Some(n) => t.Equal(n, 2)
+					.None => t.Fail("expected integer result")
+				}
+				_ => t.Fail("expected fallback sqlite connection to query")
+			}
+		}
+		.Err(e) => t.Fail("loader failed to skip symbol-missing candidate: " + e.ToString())
+	}
+}
+
+@Test
+fun TestConcurrentDefaultLoader(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let tasks: List[Task[String]] = []
+	var i: I64 = 0
+	for i < 8 {
+		tasks.Push(spawn {
+			match LoadedLibraryPath() {
+				"" => LoadedLibraryPath()
+				p => p
+			}
+		})
+		i += 1
+	}
+	var first = ""
+	for tk in tasks {
+		let p = tk.Join()
+		if first == "" {
+			first = p
+		} else {
+			t.Equal(p, first)
+		}
+	}
+	t.Assert(first.Len() > 0)
+}
+
+@When(BuildTarget.OS == .Windows)
+fun HostSystemLibraryPath() -> String {
+	"kernel32.dll"
+}
+
+@When(BuildTarget.OS == .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"/usr/lib/libSystem.B.dylib"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"libc.so.6"
+}
+
+@Test
+fun TestLoadLibraryFromReplacesDefaultWithoutLeakOrCrash(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let first = LoadedLibraryPath()
+	if first == "" { return }
+
+	// Replacing the default backend must close the old handle only after the new
+	// handle is installed, and leave database operations working.
+	match LoadLibraryFrom(first) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(LoadedLibraryPath(), first)
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory after LoadLibraryFrom failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+	match db.QueryOne("SELECT 42", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 42)
+			.None => t.Fail("expected 42 integer result")
+		}
+		_ => t.Fail("expected query result after LoadLibraryFrom")
+	}
+}
+
+@Test
+fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	match LoadLibraryFrom("") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom empty failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(LoadedLibraryPath().Len() > 0)
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+	match db.QueryOne("SELECT 7", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 7)
+			.None => t.Fail("expected 7 integer result")
+		}
+		_ => t.Fail("expected query result after LoadLibraryFrom(\"\")")
+	}
+}
+
+@Test
+fun TestSqliteStatementColumnMetadataCacheAndRowLookup(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE cache_t (id INTEGER, Name TEXT, score REAL);")
+	_ = db.Execute("INSERT INTO cache_t (id, Name, score) VALUES (?, ?, ?)", [.Integer(1), .Text("a"), .Float(1.5)])
+	_ = db.Execute("INSERT INTO cache_t (id, Name, score) VALUES (?, ?, ?)", [.Integer(2), .Text("b"), .Float(2.5)])
+
+	let stmt = match db.Prepare("SELECT id, Name, score FROM cache_t ORDER BY id") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	// Metadata resolved before stepping.
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(0), "id")
+	t.Equal(stmt.ColumnName(1), "Name")
+	t.Equal(stmt.ColumnName(2), "score")
+	t.Equal(stmt.ColumnName(-1), "")
+	t.Equal(stmt.ColumnName(99), "")
+	t.Assert(stmt.ColumnIndex("Name") == .Some(1))
+	t.Assert(stmt.ColumnIndex("name") == .None)
+	t.Assert(stmt.ColumnIndex("missing") == .None)
+
+	// Row 1: cached names and indices are shared across columns/rows.
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row 1")
+	}
+	let row1 = stmt.ReadRow()
+	t.Equal(row1.columns.Len(), 3)
+	t.Equal(row1.columns[0], "id")
+	t.Equal(row1.columns[1], "Name")
+	t.Equal(row1.columns[2], "score")
+	t.Assert(row1.ColumnIndex("Name") == .Some(1))
+	t.Assert(row1.ColumnIndex("name") == .None)
+	match row1.GetByName("Name") {
+		.Some(v) => t.Equal(v.ToString(), "a")
+		.None => t.Fail("expected Name column")
+	}
+	match row1.GetByName("name") {
+		.Some(_) => t.Fail("GetByName must stay case-sensitive")
+		.None => {}
+	}
+
+	// Row 2 reuses the cached metadata without refetching names.
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row 2")
+	}
+	let row2 = stmt.ReadRow()
+	t.Equal(row2.columns.Len(), 3)
+	t.Equal(row2.columns[1], "Name")
+	t.Assert(row2.ColumnIndex("score") == .Some(2))
+	match row2.GetByName("Name") {
+		.Some(v) => t.Equal(v.ToString(), "b")
+		.None => t.Fail("expected second Name value")
+	}
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done after Row 2")
+	}
+
+	// Reset + reuse keeps cached names/indices valid.
+	match stmt.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset failed: " + e.ToString())
+	}
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(1), "Name")
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after reset")
+	}
+	let reused = stmt.ReadRow()
+	t.Equal(reused.columns.Len(), 3)
+	t.Assert(reused.ColumnIndex("id") == .Some(0))
+	match reused.GetByName("score") {
+		.Some(v) => t.Equal(v.ToString(), "1.5")
+		.None => t.Fail("expected score after reset")
+	}
+
+	// Duplicate column names: first occurrence wins, matching the old linear scan.
+	let dup = match db.Prepare("SELECT 10 AS x, 20 AS x") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare duplicate failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = dup.Finalize()
+	}
+	match dup.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected duplicate row")
+	}
+	let dupRow = dup.ReadRow()
+	t.Assert(dupRow.ColumnIndex("x") == .Some(0))
+	t.Assert(dup.ColumnIndex("x") == .Some(0))
+	match dupRow.GetByName("x") {
+		.Some(v) => t.Equal(v.ToString(), "10")
+		.None => t.Fail("expected first duplicate column")
+	}
+
+	// Statements with no result columns cache an empty metadata snapshot.
+	let insStmt = match db.Prepare("INSERT INTO cache_t (id, Name, score) VALUES (?, ?, ?)") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare INSERT failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = insStmt.Finalize()
+	}
+	t.Equal(insStmt.ColumnCount(), 0)
+	t.Equal(insStmt.ColumnName(0), "")
+	t.Assert(insStmt.ColumnIndex("id") == .None)
+
+	// Literal-constructed rows still work and fall back to scanning columns.
+	let literalRow = Row{ columns: ["A", "b"]; values: [.Integer(1), .Text("z")] }
+	t.Assert(literalRow.ColumnIndex("A") == .Some(0))
+	t.Assert(literalRow.ColumnIndex("a") == .None)
+	match literalRow.GetByName("b") {
+		.Some(v) => t.Equal(v.ToString(), "z")
+		.None => t.Fail("expected literal row column")
+	}
+}
+
+@Test
+fun TestSqliteStatementMetadataInvalidatesOnSchemaReprepare(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE dyn (a INTEGER, b TEXT);")
+	_ = db.Execute("INSERT INTO dyn (a, b) VALUES (?, ?)", [.Integer(1), .Text("one")])
+
+	let stmt = match db.Prepare("SELECT * FROM dyn") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	t.Equal(stmt.ColumnCount(), 2)
+	t.Equal(stmt.ColumnName(0), "a")
+	t.Equal(stmt.ColumnName(1), "b")
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected initial Row")
+	}
+	let oldRow = stmt.ReadRow()
+	t.Equal(oldRow.columns.Len(), 2)
+	t.Equal(oldRow.columns[1], "b")
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done")
+	}
+
+	// Schema change adds a column; prepare_v2 auto-reprepares on the next step.
+	_ = db.Exec("ALTER TABLE dyn ADD COLUMN c REAL;")
+	_ = db.Execute("UPDATE dyn SET c = ? WHERE a = ?", [.Float(2.5), .Integer(1)])
+	match stmt.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset failed: " + e.ToString())
+	}
+	// Force a pre-step metadata load; the first step of the new execution must
+	// still refresh metadata after SQLite reprepares the statement.
+	_ = stmt.ColumnName(0)
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after schema change")
+	}
+	let newRow = stmt.ReadRow()
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(0), "a")
+	t.Equal(stmt.ColumnName(1), "b")
+	t.Equal(stmt.ColumnName(2), "c")
+	t.Equal(newRow.columns.Len(), 3)
+	t.Equal(newRow.columns[2], "c")
+	t.Assert(stmt.ColumnIndex("c") == .Some(2))
+	t.Assert(newRow.ColumnIndex("c") == .Some(2))
+	match newRow.GetByName("c") {
+		.Some(v) => t.Equal(v.ToString(), "2.5")
+		.None => t.Fail("expected new column c")
+	}
+	// The previously materialized row keeps its original metadata snapshot.
+	t.Equal(oldRow.columns.Len(), 2)
+	t.Equal(oldRow.columns[1], "b")
+	t.Assert(oldRow.ColumnIndex("c") == .None)
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done after updated row")
+	}
+
+	// Drop + recreate with different column names: cached metadata must not go stale.
+	_ = db.Exec("DROP TABLE dyn;")
+	_ = db.Exec("CREATE TABLE dyn (z TEXT, y INTEGER);")
+	_ = db.Execute("INSERT INTO dyn (z, y) VALUES (?, ?)", [.Text("renamed"), .Integer(9)])
+	match stmt.Reset() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Reset after recreate failed: " + e.ToString())
+	}
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after table recreate")
+	}
+	let recreatedRow = stmt.ReadRow()
+	t.Equal(stmt.ColumnCount(), 2)
+	t.Equal(stmt.ColumnName(0), "z")
+	t.Equal(stmt.ColumnName(1), "y")
+	t.Equal(recreatedRow.columns.Len(), 2)
+	t.Equal(recreatedRow.columns[0], "z")
+	t.Assert(stmt.ColumnIndex("a") == .None)
+	t.Assert(stmt.ColumnIndex("z") == .Some(0))
+	match recreatedRow.GetByName("z") {
+		.Some(v) => t.Equal(v.ToString(), "renamed")
+		.None => t.Fail("expected renamed column z")
+	}
+
+	// Finalize clears statement metadata while existing rows keep their snapshot.
+	match stmt.Finalize() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Finalize failed: " + e.ToString())
+	}
+	t.Equal(stmt.ColumnCount(), 0)
+	t.Equal(stmt.ColumnName(0), "")
+	t.Assert(stmt.ColumnIndex("z") == .None)
+	let finalizedRow = stmt.ReadRow()
+	t.Equal(finalizedRow.columns.Len(), 0)
+	t.Equal(finalizedRow.values.Len(), 0)
+	t.Equal(recreatedRow.columns.Len(), 2)
+	t.Assert(recreatedRow.ColumnIndex("z") == .Some(0))
+}
+
+@Test
+fun TestLoadLibraryFromMissingPathFailsCleanly(t: ^testing.Test) {
+	let missing = "__lin_sqlite_missing_library__.dylib"
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected LoadLibraryFrom to fail")
+		.Err(e) => {
+			t.Assert(e.code == ERR_LIBRARY_NOT_FOUND || e.code == ERR_SYMBOL_NOT_FOUND)
+			t.Assert(e.message.Contains(missing))
+			// Explicit non-empty paths must not fall back to env/default candidates.
+			t.Assert(e.message.Contains("(tried: " + missing + ")"))
+		}
+	}
+}
+
+@Test
+fun TestFailedExplicitLoadPreservesLoadedState(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let beforePath = LoadedLibraryPath()
+	let beforeVersion = match LibVersion() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("LibVersion failed: " + e.ToString())
+			return
+		}
+	}
+	let existingDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = existingDb.Close()
+	}
+	_ = existingDb.Exec("CREATE TABLE preserve_state (v INTEGER);")
+	_ = existingDb.Execute("INSERT INTO preserve_state (v) VALUES (?)", [.Integer(5)])
+
+	// Missing explicit path must fail without touching the active API/path.
+	let missing = "__lin_sqlite_missing_preserve__.dylib"
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected missing explicit LoadLibraryFrom to fail")
+		.Err(e) => {
+			t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+			t.Assert(e.message.Contains(missing))
+		}
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	match LoadApi(missing) {
+		.Ok(_) => t.Fail("expected missing explicit LoadApi to fail")
+		.Err(e) => t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+
+	// Symbol-less explicit library must close only its fresh handle and preserve state.
+	let bad = HostSystemLibraryPath()
+	match LoadLibraryFrom(bad) {
+		.Ok(_) => t.Fail("expected symbol-less explicit LoadLibraryFrom to fail")
+		.Err(e) => t.Equal(e.code, ERR_SYMBOL_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	match LoadApi(bad) {
+		.Ok(_) => t.Fail("expected symbol-less explicit LoadApi to fail")
+		.Err(e) => t.Equal(e.code, ERR_SYMBOL_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+
+	// Cached API and already-open database still work after all failed loads.
+	t.Assert(IsAvailable())
+	match LibVersion() {
+		.Ok(v) => t.Equal(v, beforeVersion)
+		.Err(e) => t.Fail("LibVersion after failed loads failed: " + e.ToString())
+	}
+	match existingDb.QueryOne("SELECT v FROM preserve_state", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 5)
+			.None => t.Fail("expected preserved row value")
+		}
+		_ => t.Fail("existing database unusable after failed explicit loads")
+	}
+}
+
+@Test
+fun TestOldApiCallableAfterLoadLibraryFromSwap(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let oldDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = oldDb.Close()
+	}
+	_ = oldDb.Exec("CREATE TABLE old_api_t (v INTEGER);")
+	_ = oldDb.Execute("INSERT INTO old_api_t (v) VALUES (?)", [.Integer(42)])
+
+	// Reloading the default retires the previous handle instead of dlclosing it,
+	// so databases bound to the old API table remain callable.
+	match LoadLibraryFrom("") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom empty failed: " + e.ToString())
+			return
+		}
+	}
+	match oldDb.QueryOne("SELECT v FROM old_api_t", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 42)
+			.None => t.Fail("expected old API row value")
+		}
+		_ => t.Fail("old API database broken after LoadLibraryFrom swap")
+	}
+	let newDb = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory after swap failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = newDb.Close()
+	}
+	match newDb.QueryOne("SELECT 43", []) {
+		.Ok(.Some(row)) => match row.GetInt(0) {
+			.Some(n) => t.Equal(n, 43)
+			.None => t.Fail("expected new API row value")
+		}
+		_ => t.Fail("new API database broken after swap")
+	}
+}
+
+fun ConcurrentLoaderWorker(id: I64, wasAvailable: Bool, expectedPath: String, iters: I64) -> I64 {
+	var ok: I64 = 1
+	var j: I64 = 0
+	for j < iters {
+		let lane = id % 5
+		if lane == 0 {
+			match LoadApi("") {
+				.Ok(_) => {}
+				.Err(_) => {
+					if wasAvailable {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 1 {
+			if wasAvailable {
+				match LoadLibraryFrom("") {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = 0
+					}
+				}
+			} else {
+				match LoadLibraryFrom("") {
+					.Ok(_) => {
+						ok = 0
+					}
+					.Err(_) => {}
+				}
+			}
+		} else if lane == 2 {
+			if IsAvailable() != wasAvailable {
+				ok = 0
+			}
+		} else if lane == 3 {
+			if LoadedLibraryPath() != expectedPath {
+				ok = 0
+			}
+		} else {
+			match LoadLibraryFrom("__lin_sqlite_missing_concurrent__.dylib") {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(e) => {
+					if e.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		}
+		j += 1
+	}
+	ok
+}
+
+@Test
+fun TestConcurrentLoaderOperationsRaceSafe(t: ^testing.Test) {
+	let wasAvailable = IsAvailable()
+	let expectedPath = LoadedLibraryPath()
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		let id = i
+		let available = wasAvailable
+		let path = expectedPath
+		tasks.Push(spawn { ConcurrentLoaderWorker(id, available, path, 20) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Equal(tk.Join(), 1)
+	}
+	t.Equal(LoadedLibraryPath(), expectedPath)
+	t.Equal(IsAvailable(), wasAvailable)
+}
+
+@Test
+fun TestSqliteStatementMetadataInvalidatesAfterDoneWithoutReset(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	_ = db.Exec("CREATE TABLE step_reprep (a INTEGER, b TEXT);")
+	_ = db.Execute("INSERT INTO step_reprep (a, b) VALUES (?, ?)", [.Integer(1), .Text("one")])
+
+	let stmt = match db.Prepare("SELECT * FROM step_reprep") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+
+	t.Equal(stmt.ColumnCount(), 2)
+	t.Equal(stmt.ColumnName(0), "a")
+	t.Equal(stmt.ColumnName(1), "b")
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected initial Row")
+	}
+	let first = stmt.ReadRow()
+	t.Equal(first.columns.Len(), 2)
+	t.Equal(first.columns[1], "b")
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected initial Done")
+	}
+
+	// No explicit Reset: DONE resets the statement and clears executionStarted, so
+	// the next Step invalidates cached meta before SQLite auto-reprepares the schema.
+	_ = db.Exec("ALTER TABLE step_reprep ADD COLUMN c REAL;")
+	_ = db.Execute("UPDATE step_reprep SET c = ? WHERE a = ?", [.Float(4.5), .Integer(1)])
+	t.Equal(stmt.ColumnCount(), 2)
+	match stmt.Step() {
+		.Ok(StepResult.Row) => {}
+		_ => t.Fail("expected Row after schema change without Reset")
+	}
+	let refreshed = stmt.ReadRow()
+	t.Equal(stmt.ColumnCount(), 3)
+	t.Equal(stmt.ColumnName(2), "c")
+	t.Equal(refreshed.columns.Len(), 3)
+	t.Equal(refreshed.columns[2], "c")
+	t.Assert(stmt.ColumnIndex("c") == .Some(2))
+	t.Assert(refreshed.ColumnIndex("c") == .Some(2))
+	match refreshed.GetByName("c") {
+		.Some(v) => t.Equal(v.ToString(), "4.5")
+		.None => t.Fail("expected refreshed column c")
+	}
+	// Previously materialized row keeps its metadata snapshot.
+	t.Equal(first.columns.Len(), 2)
+	t.Assert(first.ColumnIndex("c") == .None)
+	match stmt.Step() {
+		.Ok(StepResult.Done) => {}
+		_ => t.Fail("expected Done after refreshed row")
+	}
+}
+
+@Test
+fun TestInteriorNulAndEmptyStatementBoundaries(t: ^testing.Test) {
+	// Paths containing interior NUL bytes are rejected before reaching the C ABI;
+	// they must never silently truncate to a different library path.
+	match LoadLibraryFrom("libsqlite3\0.dylib") {
+		.Ok(_) => t.Fail("expected interior NUL library path to fail")
+		.Err(e) => t.Assert(e.code == ERR_LIBRARY_NOT_FOUND || e.code == ERR_SYMBOL_NOT_FOUND)
+	}
+
+	if !IsAvailable() { return }
+
+	match Database.OpenWithFlags("sqlite\0.db", OPEN_DEFAULT) {
+		.Ok(d) => {
+			_ = d.Close()
+			t.Fail("expected interior NUL database path to fail")
+		}
+		.Err(e) => {
+			t.Equal(e.code, ERR_INVALID_PARAMETER)
+			t.Assert(e.message.Contains("NUL"))
+		}
+	}
+
+	let db = match Database.OpenMemory() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("OpenMemory failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = db.Close()
+	}
+
+	// SQL text with an interior NUL must be rejected instead of truncated/executed.
+	match db.Exec("SELECT 1;\0DROP TABLE missing") {
+		.Ok(_) => t.Fail("expected interior NUL SQL to fail")
+		.Err(e) => {
+			t.Equal(e.code, ERR_INVALID_PARAMETER)
+			t.Assert(e.message.Contains("NUL"))
+		}
+	}
+	match db.Prepare("SELECT 1\0") {
+		.Ok(s) => {
+			_ = s.Finalize()
+			t.Fail("expected interior NUL prepared SQL to fail")
+		}
+		.Err(e) => {
+			t.Equal(e.code, ERR_INVALID_PARAMETER)
+			t.Assert(e.message.Contains("NUL"))
+		}
+	}
+
+	// Empty and comment-only SQL are structured errors, not crashes.
+	match db.Prepare("") {
+		.Ok(s) => {
+			_ = s.Finalize()
+			t.Fail("expected empty SQL to fail")
+		}
+		.Err(e) => t.Equal(e.code, SQLITE_ERROR)
+	}
+	match db.Prepare("  -- comment only") {
+		.Ok(s) => {
+			_ = s.Finalize()
+			t.Fail("expected comment-only SQL to fail")
+		}
+		.Err(e) => t.Equal(e.code, SQLITE_ERROR)
+	}
+
+	// Named bind lookups with interior NUL resolve to "not found" (0), and BindNamed
+	// maps that to ERR_INVALID_PARAMETER instead of binding a truncated name.
+	let stmt = match db.Prepare("SELECT :name") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Prepare named failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = stmt.Finalize()
+	}
+	t.Equal(stmt.BindParameterCount(), 1)
+	t.Equal(stmt.BindParameterIndex(":name\0junk"), 0)
+	match stmt.BindNamed(":name\0junk", .Text("x")) {
+		.Ok(_) => t.Fail("expected NUL bind name to be rejected")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_PARAMETER)
+	}
+	match stmt.BindNamed(":name", .Text("")) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("empty text bind failed: " + e.ToString())
+	}
+	match stmt.BindNamed(":name", .Blob(List[U8].WithCapacity(0))) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("empty blob bind failed: " + e.ToString())
 	}
 }
