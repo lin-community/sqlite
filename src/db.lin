@@ -81,22 +81,26 @@ def Database {
 
 	pub fun OpenWithLibrary(path: String, flags: I32, libPath: String) -> Database ! SqliteError {
 		let api = try LoadApi(libPath)
+		// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 		let cpath = match unsafe sffi.ToCString(path) {
 			.Some(p) => p
 			.None => return .Err(SqliteError.New(ERR_INVALID_PARAMETER, "path contains an interior NUL byte"))
 		}
 		defer {
+			// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 			unsafe alloc.Free(cpath)
 		}
 
 		var rawDb: ?*ffi.CVoid = .None
 		let noVfs: ?*U8 = .None
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		let rc = api.CallOpenV2(cpath, unsafe &rawDb, flags, noVfs)
 		if rc != SQLITE_OK {
 			var msg = ResultCodeName(rc)
 			var ext = rc
 			if let .Some(h) = rawDb {
 				if let .Some(mp) = api.CallErrmsg(h) {
+					// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 					msg = unsafe sffi.StringFromC(mp)
 				}
 				ext = api.CallExtendedErrcode(h)
@@ -123,6 +127,7 @@ def Database {
 		match self.state.handle {
 			.Some(h) => {
 				let msg = match self.state.api.CallErrmsg(h) {
+					// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 					.Some(mp) => unsafe sffi.StringFromC(mp)
 					.None => ResultCodeName(code)
 				}
@@ -154,25 +159,30 @@ def Database {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot exec on a closed database"))
 		}
+		// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 		let csql = match unsafe sffi.ToCString(sql) {
 			.Some(p) => p
 			.None => return .Err(SqliteError.New(ERR_INVALID_PARAMETER, "SQL contains an interior NUL byte"))
 		}
 		defer {
+			// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 			unsafe alloc.Free(csql)
 		}
 
 		var errPtr: ?*U8 = .None
 		let noCb: ?*ffi.CVoid = .None
 		let noArg: ?*ffi.CVoid = .None
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		let errOut: ?*?*U8 = .Some(unsafe &errPtr)
 		let rc = self.state.api.CallExec(h, csql, noCb, noArg, errOut)
 		if rc != SQLITE_OK {
 			var msg = ResultCodeName(rc)
 			if let .Some(ep) = errPtr {
+				// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 				msg = unsafe sffi.StringFromC(ep)
 				self.state.api.CallFree(ep as *ffi.CVoid)
 			} else if let .Some(mp) = self.state.api.CallErrmsg(h) {
+				// SAFETY: pointer is a non-null NUL-terminated C string returned by SQLite for this scope.
 				msg = unsafe sffi.StringFromC(mp)
 			}
 			let ext = self.state.api.CallExtendedErrcode(h)
@@ -191,16 +201,19 @@ def Database {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot prepare on a closed database"))
 		}
+		// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 		let csql = match unsafe sffi.ToCString(sql) {
 			.Some(p) => p
 			.None => return .Err(SqliteError.New(ERR_INVALID_PARAMETER, "SQL contains an interior NUL byte"))
 		}
 		defer {
+			// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 			unsafe alloc.Free(csql)
 		}
 
 		var rawStmt: ?*ffi.CVoid = .None
 		let noTail: ?*?*U8 = .None
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		let rc = self.state.api.CallPrepareV2(h, csql, sql.Len() as I32, unsafe &rawStmt, noTail)
 		if rc != SQLITE_OK { return .Err(self.LastError(rc, sql)) }
 		if let .None = rawStmt {
@@ -389,6 +402,7 @@ def Statement {
 		var i: I32 = 0
 		for i < count {
 			let name = match self.db.state.api.CallColumnName(h, i) {
+				// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 				.Some(ptr) => unsafe sffi.StringFromC(ptr)
 				.None => ""
 			}
@@ -426,11 +440,13 @@ def Statement {
 	pub fun BindParameterIndex(self, name: String) -> I32 {
 		match self.state.handle {
 			.Some(h) => {
+				// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 				let cname = match unsafe sffi.ToCString(name) {
 					.Some(p) => p
 					.None => return 0
 				}
 				defer {
+					// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 					unsafe alloc.Free(cname)
 				}
 				self.db.state.api.CallBindParameterIndex(h, cname)
@@ -501,6 +517,7 @@ def Statement {
 			rc = self.db.state.api.CallBindText(h, index, emptyPtr, 0, SQLITE_TRANSIENT)
 		} else {
 			fixed (value) {
+				// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 				let textPtr: ?*U8 = .Some(unsafe value.AsPtr())
 				rc = self.db.state.api.CallBindText(h, index, textPtr, value.Len() as I32, SQLITE_TRANSIENT)
 			}
@@ -523,6 +540,7 @@ def Statement {
 			rc = self.db.state.api.CallBindBlob(h, index, emptyPtr, 0, SQLITE_TRANSIENT)
 		} else {
 			fixed (value) {
+				// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 				let blobPtr: ?*ffi.CVoid = .Some((unsafe value.AsPtr()) as *ffi.CVoid)
 				rc = self.db.state.api.CallBindBlob(h, index, blobPtr, value.Len() as I32, SQLITE_TRANSIENT)
 			}
@@ -726,6 +744,7 @@ def Statement {
 				let n = self.db.state.api.CallColumnBytes(h, col)
 				if n <= 0 { return "" }
 				match ptrOpt {
+					// SAFETY: pointer and validated byte length refer to a live buffer owned by the native library.
 					.Some(ptr) => unsafe sffi.StringFromBytes(ptr, n as I64)
 					.None => ""
 				}
@@ -748,6 +767,7 @@ def Statement {
 						let bytes = raw as *U8
 						var i: I64 = 0
 						for i < n {
+							// SAFETY: pointer is non-null and indexed strictly within validated native buffer bounds.
 							out.Push(unsafe bytes[i])
 							i += 1
 						}
