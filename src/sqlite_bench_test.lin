@@ -1,0 +1,28 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchCandidateLibraryPaths(b: ^testing.Bench) {
+	b.Iter { =>
+		let paths = CandidateLibraryPaths("")
+		b.Keep(paths.Len())
+	}
+}
+
+@Bench
+fun BenchCandidateLibraryPathsOverride(b: ^testing.Bench) {
+	let overrides = [
+		"/usr/lib/libsqlite3.so",
+		"/opt/homebrew/lib/libsqlite3.dylib",
+		"sqlite3.dll",
+		"",
+	]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let p = overrides[state[0] & 3]
+		state[0] = state[0] + 1
+		let paths = CandidateLibraryPaths(p)
+		b.Keep(paths.Len())
+	}
+}
