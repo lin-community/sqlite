@@ -182,14 +182,18 @@ def Row {
 	/// Returns the column name at `index`, or `.None` if out of bounds.
 
 	pub fun ColumnName(self, index: I64) -> ?String {
-		if index < 0 || index >= self.columns.Len() { return .None }
+		if index < 0 || index >= self.columns.Len() {
+			return .None
+		}
 		.Some(self.columns[index])
 	}
 
 	/// Returns the value at `index`, or `.None` if out of bounds.
 
 	pub fun Get(self, index: I64) -> ?Value {
-		if index < 0 || index >= self.values.Len() { return .None }
+		if index < 0 || index >= self.values.Len() {
+			return .None
+		}
 		.Some(self.values[index])
 	}
 
@@ -199,10 +203,14 @@ def Row {
 	/// back to scanning `columns` in order. Duplicate names resolve to the first column.
 
 	pub fun ColumnIndex(self, name: String) -> ?I64 {
-		if self.colIndex.Len() > 0 { return self.colIndex.Get(name) }
+		if self.colIndex.Len() > 0 {
+			return self.colIndex.Get(name)
+		}
 		var i: I64 = 0
 		for i < self.columns.Len() {
-			if self.columns[i] == name { return .Some(i) }
+			if self.columns[i] == name {
+				return .Some(i)
+			}
 			i += 1
 		}
 		.None
@@ -213,7 +221,9 @@ def Row {
 	pub fun GetByName(self, name: String) -> ?Value {
 		match self.ColumnIndex(name) {
 			.Some(i) => {
-				if i < self.values.Len() { return .Some(self.values[i]) }
+				if i < self.values.Len() {
+					return .Some(self.values[i])
+				}
 				.None
 			}
 			.None => .None

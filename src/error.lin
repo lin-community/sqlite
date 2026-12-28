@@ -125,7 +125,9 @@ def SqliteError {
 	/// Returns the primary (low 8-bit) SQLite result code, or negative binding error code.
 
 	pub fun PrimaryCode(self) -> I32 {
-		if self.code < 0 { return self.code }
+		if self.code < 0 {
+			return self.code
+		}
 		self.code & 0xFF
 	}
 

@@ -16,7 +16,12 @@ fun TestErrorCodesAndFormatting(t: ^testing.Test) {
 	t.Equal(ResultCodeName(ERR_DATABASE_CLOSED), "ERR_DATABASE_CLOSED")
 
 	// Extended constraint code (SQLITE_CONSTRAINT_UNIQUE = 2067 = (8 << 8) | 19)
-	let extErr = SqliteError.WithContext(SQLITE_CONSTRAINT, 2067, "UNIQUE constraint failed: users.email", "INSERT INTO users VALUES (?)")
+	let extErr = SqliteError.WithContext(
+		SQLITE_CONSTRAINT,
+		2067,
+		"UNIQUE constraint failed: users.email",
+		"INSERT INTO users VALUES (?)",
+	)
 	t.Equal(extErr.PrimaryCode(), SQLITE_CONSTRAINT)
 	t.Assert(extErr.IsConstraint())
 	t.Assert(!extErr.IsBusy())
@@ -115,9 +120,9 @@ fun TestColumnTypesValuesAndRows(t: ^testing.Test) {
 
 @Test
 fun TestLibraryPathResolution(t: ^testing.Test) {
-	let win = ResolveLibraryCandidates("C:\\custom\\sqlite3.dll", "sqlite3.dll", "windows")
+	let win = ResolveLibraryCandidates(#"C:\custom\sqlite3.dll"#, "sqlite3.dll", "windows")
 	t.Assert(win.Len() >= 3)
-	t.Equal(win[0], "C:\\custom\\sqlite3.dll")
+	t.Equal(win[0], #"C:\custom\sqlite3.dll"#)
 	t.Equal(win[1], "sqlite3.dll")
 
 	let mac = ResolveLibraryCandidates("", "/custom/libsqlite3.dylib", "macos")
@@ -129,16 +134,18 @@ fun TestLibraryPathResolution(t: ^testing.Test) {
 	t.Equal(linux[1], "libsqlite3.so")
 
 	// Explicit override is an exact candidate with no env/default fallback.
-	let exact = CandidateLibraryPaths("C:\\custom\\sqlite3.dll")
+	let exact = CandidateLibraryPaths(#"C:\custom\sqlite3.dll"#)
 	t.Equal(exact.Len(), 1)
-	t.Equal(exact[0], "C:\\custom\\sqlite3.dll")
+	t.Equal(exact[0], #"C:\custom\sqlite3.dll"#)
 }
 
 // --- End-to-End SQLite3 Tests (auto-run when sqlite3 shared library is available) ---
 
 @Test
 fun TestSqliteEndToEndCrudAndTypes(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	match LibVersion() {
 		.Ok(ver) => t.Assert(ver.Len() > 0)
@@ -297,7 +304,9 @@ fun TestSqliteEndToEndCrudAndTypes(t: ^testing.Test) {
 
 @Test
 fun TestSqliteNamedParamsAndQueryHelpers(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let db = match Database.OpenMemory() {
 		.Ok(d) => d
@@ -385,7 +394,9 @@ fun TestSqliteNamedParamsAndQueryHelpers(t: ^testing.Test) {
 
 @Test
 fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let db = match Database.OpenMemory() {
 		.Ok(d) => d
@@ -437,11 +448,11 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 	}
 
 	// Transaction helper: automatic rollback on error
-	let txErr = Transaction[I64](db, (tx) => {
+	let txErr = Transaction[I64](db) { tx =>
 		_ = try tx.Execute("UPDATE accounts SET balance = 500 WHERE email = ?", [.Text("a@example.com")])
-		// Trigger UNIQUE constraint violation -> triggers rollback
 		tx.Execute("INSERT INTO accounts (email, balance) VALUES (?, ?)", [.Text("a@example.com"), .Integer(0)])
-	})
+	}
+	// Trigger UNIQUE constraint violation -> triggers rollback
 	match txErr {
 		.Ok(_) => t.Fail("expected constraint error")
 		.Err(e) => {
@@ -461,7 +472,9 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 	}
 
 	// Transaction helper: automatic commit on Ok
-	let txOk = Transaction[I64](db, (tx) => { tx.Execute("UPDATE accounts SET balance = 250 WHERE email = ?", [.Text("a@example.com")]) })
+	let txOk = Transaction[I64](db) { tx =>
+		tx.Execute("UPDATE accounts SET balance = 250 WHERE email = ?", [.Text("a@example.com")])
+	}
 	match txOk {
 		.Ok(changed) => t.Equal(changed, 1)
 		.Err(e) => t.Fail("Transaction commit failed: " + e.ToString())
@@ -489,7 +502,7 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("SetBusyTimeout failed: " + e.ToString())
 	}
-	match db.WithTransaction((tx) => {
+	match db.WithTransaction(tx => {
 		_ = try tx.Execute("UPDATE accounts SET balance = 300 WHERE email = ?", [.Text("a@example.com")])
 		.Ok(.())
 	}) {
@@ -536,7 +549,9 @@ fun TestSqliteTransactionsAndErrors(t: ^testing.Test) {
 
 @Test
 fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let db = match Database.OpenMemory() {
 		.Ok(d) => d
@@ -555,10 +570,10 @@ fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
 
 	// Transaction must roll back when COMMIT fails due to a deferred FK violation,
 	// leaving the connection outside any active transaction.
-	let txRes = Transaction[I64](db, (tx) => {
+	let txRes = Transaction[I64](db) { tx =>
 		_ = try tx.Execute("INSERT INTO child (id, pid) VALUES (?, ?)", [.Integer(1), .Integer(999)])
 		.Ok(1)
-	})
+	}
 	match txRes {
 		.Ok(_) => t.Fail("expected deferred FK commit failure")
 		.Err(e) => t.Assert(e.IsConstraint())
@@ -573,10 +588,10 @@ fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
 	}
 
 	// WithTransaction must have the same rollback-on-commit-failure guarantee.
-	let withRes = db.WithTransaction((tx) => {
+	let withRes = db.WithTransaction { tx =>
 		_ = try tx.Execute("INSERT INTO child (id, pid) VALUES (?, ?)", [.Integer(2), .Integer(999)])
 		.Ok(.())
-	})
+	}
 	match withRes {
 		.Ok(_) => t.Fail("expected deferred FK commit failure from WithTransaction")
 		.Err(e) => t.Assert(e.IsConstraint())
@@ -591,7 +606,7 @@ fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
 	}
 
 	// A valid transaction after the failed commits must still work.
-	match Transaction[I64](db, (tx) => {
+	match Transaction[I64](db, tx => {
 		_ = try tx.Execute("INSERT INTO parent (id) VALUES (?)", [.Integer(7)])
 		.Ok(1)
 	}) {
@@ -603,7 +618,9 @@ fun TestTransactionRollbackOnCommitFailure(t: ^testing.Test) {
 
 @Test
 fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	// A library that dlopens but lacks SQLite symbols must not stop candidate iteration:
 	// an env candidate with missing symbols must fall through to the real system SQLite.
 	let bad = HostSystemLibraryPath()
@@ -655,7 +672,9 @@ fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
 
 @Test
 fun TestConcurrentDefaultLoader(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	let tasks: List[Task[String]] = []
 	var i: I64 = 0
 	for i < 8 {
@@ -696,9 +715,13 @@ fun HostSystemLibraryPath() -> String {
 
 @Test
 fun TestLoadLibraryFromReplacesDefaultWithoutLeakOrCrash(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	let first = LoadedLibraryPath()
-	if first == "" { return }
+	if first == "" {
+		return
+	}
 
 	// Replacing the default backend must close the old handle only after the new
 	// handle is installed, and leave database operations working.
@@ -731,7 +754,9 @@ fun TestLoadLibraryFromReplacesDefaultWithoutLeakOrCrash(t: ^testing.Test) {
 
 @Test
 fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	match LoadLibraryFrom("") {
 		.Ok(_) => {}
 		.Err(e) => {
@@ -755,13 +780,15 @@ fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
 			.Some(n) => t.Equal(n, 7)
 			.None => t.Fail("expected 7 integer result")
 		}
-		_ => t.Fail("expected query result after LoadLibraryFrom(\"\")")
+		_ => t.Fail(#"expected query result after LoadLibraryFrom("")"#)
 	}
 }
 
 @Test
 fun TestSqliteStatementColumnMetadataCacheAndRowLookup(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let db = match Database.OpenMemory() {
 		.Ok(d) => d
@@ -908,7 +935,9 @@ fun TestSqliteStatementColumnMetadataCacheAndRowLookup(t: ^testing.Test) {
 
 @Test
 fun TestSqliteStatementMetadataInvalidatesOnSchemaReprepare(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let db = match Database.OpenMemory() {
 		.Ok(d) => d
@@ -1042,7 +1071,9 @@ fun TestLoadLibraryFromMissingPathFailsCleanly(t: ^testing.Test) {
 
 @Test
 fun TestFailedExplicitLoadPreservesLoadedState(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	let beforePath = LoadedLibraryPath()
 	let beforeVersion = match LibVersion() {
 		.Ok(v) => v
@@ -1110,7 +1141,9 @@ fun TestFailedExplicitLoadPreservesLoadedState(t: ^testing.Test) {
 
 @Test
 fun TestOldApiCallableAfterLoadLibraryFromSwap(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	let oldDb = match Database.OpenMemory() {
 		.Ok(d) => d
 		.Err(e) => {
@@ -1236,7 +1269,9 @@ fun TestConcurrentLoaderOperationsRaceSafe(t: ^testing.Test) {
 
 @Test
 fun TestSqliteStatementMetadataInvalidatesAfterDoneWithoutReset(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let db = match Database.OpenMemory() {
 		.Ok(d) => d
@@ -1316,7 +1351,9 @@ fun TestInteriorNulAndEmptyStatementBoundaries(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.code == ERR_LIBRARY_NOT_FOUND || e.code == ERR_SYMBOL_NOT_FOUND)
 	}
 
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	match Database.OpenWithFlags("sqlite\0.db", OPEN_DEFAULT) {
 		.Ok(d) => {

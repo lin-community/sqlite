@@ -1,7 +1,7 @@
 //! High-level SQLite3 `Database` and `Statement` wrappers.
 
 import core.ffi
-import std.alloc
+import core.alloc
 import std.ffi as sffi
 
 // SQLITE_TRANSIENT tells SQLite to make its own private copy of text/blob data immediately.
@@ -144,7 +144,9 @@ def Database {
 		match self.state.handle {
 			.Some(h) => {
 				let rc = self.state.api.CallCloseV2(h)
-				if rc != SQLITE_OK { return .Err(self.LastError(rc, "")) }
+				if rc != SQLITE_OK {
+					return .Err(self.LastError(rc, ""))
+				}
 				self.state.handle = .None
 				.Ok(.())
 			}
@@ -215,7 +217,9 @@ def Database {
 		let noTail: ?*?*U8 = .None
 		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		let rc = self.state.api.CallPrepareV2(h, csql, sql.Len() as I32, unsafe &rawStmt, noTail)
-		if rc != SQLITE_OK { return .Err(self.LastError(rc, sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.LastError(rc, sql))
+		}
 		if let .None = rawStmt {
 			return .Err(SqliteError.WithContext(SQLITE_ERROR, SQLITE_ERROR, "empty or comment-only SQL statement", sql))
 		}
@@ -366,7 +370,9 @@ def Database {
 			.None => return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot set busy timeout on a closed database"))
 		}
 		let rc = self.state.api.CallBusyTimeout(h, ms)
-		if rc != SQLITE_OK { return .Err(self.LastError(rc, "")) }
+		if rc != SQLITE_OK {
+			return .Err(self.LastError(rc, ""))
+		}
 		.Ok(.())
 	}
 }
@@ -385,7 +391,9 @@ def Statement {
 	/// Resolves the column count, column names, and exact-name column index map once
 	/// per statement execution, avoiding per-row `sqlite3_column_name` FFI calls.
 	fun EnsureMeta(self) {
-		if self.state.metaLoaded { return }
+		if self.state.metaLoaded {
+			return
+		}
 		self.state.metaLoaded = true
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
@@ -463,7 +471,9 @@ def Statement {
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
 		}
 		let rc = self.db.state.api.CallBindNull(h, index)
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -475,7 +485,9 @@ def Statement {
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
 		}
 		let rc = self.db.state.api.CallBindInt(h, index, value)
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -487,7 +499,9 @@ def Statement {
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
 		}
 		let rc = self.db.state.api.CallBindInt64(h, index, value)
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -499,7 +513,9 @@ def Statement {
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
 		}
 		let rc = self.db.state.api.CallBindDouble(h, index, value)
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -522,7 +538,9 @@ def Statement {
 				rc = self.db.state.api.CallBindText(h, index, textPtr, value.Len() as I32, SQLITE_TRANSIENT)
 			}
 		}
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -545,7 +563,9 @@ def Statement {
 				rc = self.db.state.api.CallBindBlob(h, index, blobPtr, value.Len() as I32, SQLITE_TRANSIENT)
 			}
 		}
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -577,7 +597,12 @@ def Statement {
 	pub fun BindNamed(self, name: String, value: Value) -> Unit ! SqliteError {
 		let idx = self.BindParameterIndex(name)
 		if idx <= 0 {
-			return .Err(SqliteError.WithContext(ERR_INVALID_PARAMETER, ERR_INVALID_PARAMETER, "unknown bind parameter: " + name, self.state.sql))
+			return .Err(SqliteError.WithContext(
+				ERR_INVALID_PARAMETER,
+				ERR_INVALID_PARAMETER,
+				"unknown bind parameter: " + name,
+				self.state.sql,
+			))
 		}
 		self.BindValue(idx, value)
 	}
@@ -596,7 +621,9 @@ def Statement {
 			self.InvalidateMeta()
 		}
 		let rc = self.db.state.api.CallStep(h)
-		if rc == SQLITE_ROW { return .Ok(.Row) }
+		if rc == SQLITE_ROW {
+			return .Ok(.Row)
+		}
 		if rc == SQLITE_DONE {
 			self.state.executionStarted = false
 			// SQLite returns SQLITE_MISUSE if stepped again after DONE without a reset;
@@ -619,7 +646,9 @@ def Statement {
 		let rc = self.db.state.api.CallReset(h)
 		self.state.executionStarted = false
 		self.InvalidateMeta()
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -631,7 +660,9 @@ def Statement {
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot clear bindings on a finalized statement"))
 		}
 		let rc = self.db.state.api.CallClearBindings(h)
-		if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
 		.Ok(.())
 	}
 
@@ -645,7 +676,9 @@ def Statement {
 				self.state.handle = .None
 				self.state.executionStarted = false
 				self.InvalidateMeta()
-				if rc != SQLITE_OK { return .Err(self.db.LastError(rc, self.state.sql)) }
+				if rc != SQLITE_OK {
+					return .Err(self.db.LastError(rc, self.state.sql))
+				}
 				.Ok(.())
 			}
 			.None => .Ok(.())
@@ -688,7 +721,9 @@ def Statement {
 		match self.state.handle {
 			.Some(_) => {
 				self.EnsureMeta()
-				if col < 0 || col as I64 >= self.state.columns.Len() { return "" }
+				if col < 0 || col as I64 >= self.state.columns.Len() {
+					return ""
+				}
 				self.state.columns[col as I64]
 			}
 			.None => ""
@@ -742,7 +777,9 @@ def Statement {
 			.Some(h) => {
 				let ptrOpt = self.db.state.api.CallColumnText(h, col)
 				let n = self.db.state.api.CallColumnBytes(h, col)
-				if n <= 0 { return "" }
+				if n <= 0 {
+					return ""
+				}
 				match ptrOpt {
 					// SAFETY: pointer and validated byte length refer to a live buffer owned by the native library.
 					.Some(ptr) => unsafe sffi.StringFromBytes(ptr, n as I64)
@@ -761,7 +798,9 @@ def Statement {
 			.Some(h) => {
 				let ptrOpt = self.db.state.api.CallColumnBlob(h, col)
 				let n = self.db.state.api.CallColumnBytes(h, col) as I64
-				if n <= 0 { return out }
+				if n <= 0 {
+					return out
+				}
 				match ptrOpt {
 					.Some(raw) => {
 						let bytes = raw as *U8

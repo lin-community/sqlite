@@ -1,165 +1,27 @@
-//! Cross-platform dynamic loader (`LoadLibraryA` / `dlopen`) and SQLite3 C API vtable.
+//! Cross-platform `dynload`-backed dynamic loader and SQLite3 C API vtable.
 
 import core.ffi
-import std.alloc
+import dynload
 import std.ffi as sffi
-import std.os
-
-// --- Platform Dynamic Library Primitives ---
-
-@When(BuildTarget.OS == .Windows)
-@Extern("LoadLibraryA", lib: "kernel32")
-fun win_load_library(name: *U8) -> ?*ffi.CVoid
-
-@When(BuildTarget.OS == .Windows)
-@Extern("GetProcAddress", lib: "kernel32")
-fun win_get_proc_address(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
-
-@When(BuildTarget.OS == .Windows)
-@Extern("FreeLibrary", lib: "kernel32")
-fun win_free_library(handle: *ffi.CVoid) -> I32
-
-@When(BuildTarget.IS_UNIX)
-@Extern("dlopen", lib: "dl")
-fun unix_dlopen(name: *U8, flags: I32) -> ?*ffi.CVoid
-
-@When(BuildTarget.IS_UNIX)
-@Extern("dlsym", lib: "dl")
-fun unix_dlsym(handle: *ffi.CVoid, name: *U8) -> ?*ffi.CVoid
-
-@When(BuildTarget.IS_UNIX)
-@Extern("dlclose", lib: "dl")
-fun unix_dlclose(handle: *ffi.CVoid) -> I32
-
-@When(BuildTarget.OS == .Windows)
-fun DynOpen(path: String) -> ?*ffi.CVoid {
-	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
-	let cpath = match unsafe sffi.ToCString(path) {
-		.Some(p) => p
-		.None => return .None
-	}
-	defer {
-		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
-		unsafe alloc.Free(cpath)
-	}
-	// SAFETY: cpath is a valid NUL-terminated C string for this synchronous OS dynamic loader call.
-	unsafe win_load_library(cpath)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun DynOpen(path: String) -> ?*ffi.CVoid {
-	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
-	let cpath = match unsafe sffi.ToCString(path) {
-		.Some(p) => p
-		.None => return .None
-	}
-	defer {
-		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
-		unsafe alloc.Free(cpath)
-	}
-	// RTLD_LAZY = 1 across Linux, macOS, and FreeBSD.
-	// SAFETY: cpath is a valid NUL-terminated C string for this synchronous OS dynamic loader call.
-	unsafe unix_dlopen(cpath, 1)
-}
-
-@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
-fun DynOpen(path: String) -> ?*ffi.CVoid {
-	_ = path
-	.None
-}
-
-@When(BuildTarget.OS == .Windows)
-fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
-	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
-	let cname = match unsafe sffi.ToCString(name) {
-		.Some(p) => p
-		.None => return .None
-	}
-	defer {
-		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
-		unsafe alloc.Free(cname)
-	}
-	// SAFETY: handle is a valid loaded library handle and cname is a valid NUL-terminated C string.
-	unsafe win_get_proc_address(handle, cname)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
-	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
-	let cname = match unsafe sffi.ToCString(name) {
-		.Some(p) => p
-		.None => return .None
-	}
-	defer {
-		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
-		unsafe alloc.Free(cname)
-	}
-	// SAFETY: handle is a valid loaded library handle and cname is a valid NUL-terminated C string.
-	unsafe unix_dlsym(handle, cname)
-}
-
-@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
-fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
-	_ = handle
-	_ = name
-	.None
-}
-
-@When(BuildTarget.OS == .Windows)
-fun DynClose(handle: *ffi.CVoid) {
-	// SAFETY: handle was opened by DynOpen and is closed at most once when no longer referenced.
-	_ = unsafe win_free_library(handle)
-}
-
-@When(BuildTarget.IS_UNIX)
-fun DynClose(handle: *ffi.CVoid) {
-	// SAFETY: handle was opened by DynOpen and is closed at most once when no longer referenced.
-	_ = unsafe unix_dlclose(handle)
-}
-
-@When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
-fun DynClose(handle: *ffi.CVoid) {
-	_ = handle
-}
-
-@When(BuildTarget.OS == .Windows)
-fun HostOsName() -> String {
-	"windows"
-}
-
-@When(BuildTarget.OS == .MacOS)
-fun HostOsName() -> String {
-	"macos"
-}
-
-@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
-fun HostOsName() -> String {
-	"linux"
-}
 
 // --- Library Path Resolution ---
 
 fun AppendUnique(list: List[String], item: String) {
-	if item == "" { return }
+	if item == "" {
+		return
+	}
 	var i: I64 = 0
 	for i < list.Len() {
-		if list[i] == item { return }
+		if list[i] == item {
+			return
+		}
 		i += 1
 	}
 	list.Push(item)
 }
 
-/// Returns the ordered list of candidate shared library names/paths for a given OS name.
-///
-/// Order of precedence:
-/// 1. `overridePath` (if non-empty)
-/// 2. `envPath` (typically from `LIN_SQLITE_LIB`, if non-empty)
-/// 3. Platform-standard shared library names and fallback system locations
-pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+fun DefaultSqliteLibraryNames(osName: String) -> List[String] {
 	let list: List[String] = []
-	AppendUnique(list, overridePath)
-	AppendUnique(list, envPath)
-
 	if osName == "windows" {
 		AppendUnique(list, "sqlite3.dll")
 		AppendUnique(list, "libsqlite3-0.dll")
@@ -180,26 +42,49 @@ pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: 
 	list
 }
 
+/// Returns the ordered list of candidate shared library names/paths for a given OS name.
+///
+/// Order of precedence:
+/// 1. `overridePath` (if non-empty)
+/// 2. `envPath` (typically from `LIN_SQLITE_LIB`, if non-empty)
+/// 3. Platform-standard shared library names and fallback system locations
+pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+	let list: List[String] = []
+	AppendUnique(list, overridePath)
+	AppendUnique(list, envPath)
+	for name in DefaultSqliteLibraryNames(osName) {
+		AppendUnique(list, name)
+	}
+	list
+}
+
 /// Returns the candidate shared library paths for the current host platform,
 /// honoring the `LIN_SQLITE_LIB` environment variable. An explicit non-empty
 /// `overridePath` is used exclusively (no env/default fallback).
 pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {
-	if overridePath != "" {
-		let exact: List[String] = []
-		AppendUnique(exact, overridePath)
-		return exact
+	dynload.ResolveCandidates(overridePath, "LIN_SQLITE_LIB", DefaultSqliteLibraryNames(dynload.HostOsName()))
+}
+
+fun MapDynError(err: dynload.DynError) -> SqliteError {
+	match err.kind {
+		.SymbolNotFound => SqliteError.New(ERR_SYMBOL_NOT_FOUND, err.message)
+		.InvalidSymbol => SqliteError.New(ERR_SYMBOL_NOT_FOUND, err.message)
+		.InvalidPath => SqliteError.New(ERR_LIBRARY_NOT_FOUND, err.message)
+		.Closed => SqliteError.New(ERR_LIBRARY_NOT_FOUND, err.message)
+		.OpenFailed => SqliteError.New(
+			ERR_LIBRARY_NOT_FOUND,
+			"unable to load SQLite3 shared library: " + err.message + "; set LIN_SQLITE_LIB or install sqlite3",
+		)
+		.NoCandidates => SqliteError.New(
+			ERR_LIBRARY_NOT_FOUND,
+			"unable to load SQLite3 shared library: " + err.message + "; set LIN_SQLITE_LIB or install sqlite3",
+		)
 	}
-	let envPath = match os.LookupEnv("LIN_SQLITE_LIB") {
-		.Some(v) => v
-		.None => ""
-	}
-	ResolveLibraryCandidates("", envPath, HostOsName())
 }
 
 // --- SQLite3 C API Function Pointer Table ---
 
 struct SqliteApi {
-	handle: *ffi.CVoid
 	path: String
 	libversion: ffi.CFunc[() -> ?*U8]
 	libversionNumber: ffi.CFunc[() -> I32]
@@ -238,27 +123,25 @@ struct SqliteApi {
 	getAutocommit: ffi.CFunc[(*ffi.CVoid) -> I32]
 }
 
-fun RequireSym(handle: *ffi.CVoid, name: String) -> *ffi.CVoid ! SqliteError {
-	match DynSym(handle, name) {
-		.Some(ptr) => .Ok(ptr)
-		.None => .Err(SqliteError.New(ERR_SYMBOL_NOT_FOUND, "missing SQLite3 symbol: " + name))
-	}
+fun RequireSym(handle: dynload.DynHandle, name: String) -> *ffi.CVoid ! dynload.DynError {
+	let sym = try dynload.Sym(handle, name)
+	.Ok(sym.Raw())
 }
 
-fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^SqliteApi ! SqliteError {
+fun LoadApiFromHandle(handle: dynload.DynHandle, path: String) -> ^SqliteApi ! dynload.DynError {
 	// Resolve every required symbol before publishing or performing any init side effect.
 	let pLibversion = try RequireSym(handle, "sqlite3_libversion")
 	let pLibversionNumber = try RequireSym(handle, "sqlite3_libversion_number")
 	let pOpenV2 = try RequireSym(handle, "sqlite3_open_v2")
-	let pCloseV2 = match DynSym(handle, "sqlite3_close_v2") {
-		.Some(p) => p
-		.None => try RequireSym(handle, "sqlite3_close")
+	let pCloseV2 = match dynload.Sym(handle, "sqlite3_close_v2") {
+		.Ok(s) => s.Raw()
+		.Err(_) => try RequireSym(handle, "sqlite3_close")
 	}
 	let pErrmsg = try RequireSym(handle, "sqlite3_errmsg")
 	let pErrcode = try RequireSym(handle, "sqlite3_errcode")
-	let pExtendedErrcode = match DynSym(handle, "sqlite3_extended_errcode") {
-		.Some(p) => p
-		.None => pErrcode
+	let pExtendedErrcode = match dynload.Sym(handle, "sqlite3_extended_errcode") {
+		.Ok(s) => s.Raw()
+		.Err(_) => pErrcode
 	}
 	let pExec = try RequireSym(handle, "sqlite3_exec")
 	let pFree = try RequireSym(handle, "sqlite3_free")
@@ -291,17 +174,16 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^SqliteApi ! SqliteEr
 
 	// Some Windows builds (e.g. CPython / AWS CLI) compile SQLite with SQLITE_OMIT_AUTOINIT,
 	// requiring an explicit idempotent sqlite3_initialize() call before opening any database.
-	if let .Some(pInit) = DynSym(handle, "sqlite3_initialize") {
-		let initFn = pInit as ffi.CFunc[() -> I32]
+	if let .Ok(initSym) = dynload.Sym(handle, "sqlite3_initialize") {
+		let initFn = initSym.AsFunc[() -> I32]()
 		// SAFETY: SQLite initialization symbol resolved from the loaded library matching its C ABI; called once during library load.
 		let rc = unsafe initFn.Call()
 		if rc != SQLITE_OK {
-			return .Err(SqliteError.New(rc, "sqlite3_initialize failed"))
+			return .Err(dynload.DynError.New(.OpenFailed, "sqlite3_initialize failed"))
 		}
 	}
 
 	.Ok(box SqliteApi{
-		handle: handle
 		path: path
 		libversion: pLibversion as ffi.CFunc[() -> ?*U8]
 		libversionNumber: pLibversionNumber as ffi.CFunc[() -> I32]
@@ -341,133 +223,56 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^SqliteApi ! SqliteEr
 	})
 }
 
-// SAFETY: global library API cache accessed exclusively while holding the loader lock.
-unsafe var gDefaultApi: ?^SqliteApi = .None
-// Retired handles stay mapped until process exit to eliminate hot-swap use-after-free.
-// SAFETY: global list of retired library handles accessed exclusively while holding the loader lock.
-unsafe var gRetiredHandles: List[*ffi.CVoid] = []
-// Channel semaphore: token present means locked, empty means unlocked.
-let gLoadLock: Channel[Bool] = Channel[Bool].New(1)
-let gLoadReleaseSignal: Channel[Bool] = Channel[Bool].New(1)
+// SAFETY: Initialized once and never reassigned; inner state is synchronized by dynload.SafeRegistry.
+unsafe var gSqliteRegistry: dynload.SafeRegistry[^SqliteApi] = dynload.SafeRegistry[^SqliteApi].New()
 
-fun AcquireLoadLock() {
-	for true {
-		match gLoadLock.TrySend(true) {
-			.Ok => {
-				return
-			}
-			.Full => {
-				_ = <-gLoadReleaseSignal
-			}
-			.Closed => {
-				panic "sqlite dynamic loader lock channel closed"
-			}
-		}
-	}
-}
-
-fun ReleaseLoadLock() {
-	_ = <-gLoadLock
-	_ = gLoadReleaseSignal.TrySend(true)
-}
-
-fun RetireHandle(handle: *ffi.CVoid) {
-	// SAFETY: caller holds the loader lock serializing access to global library state.
-	unsafe {
-		gRetiredHandles.Push(handle)
-	}
-}
-
-/// Caller must hold the loader lock.
-fun LoadApiFromCandidatesLocked(candidates: List[String], cacheDefault: Bool) -> ^SqliteApi ! SqliteError {
-	var tried = ""
-	var firstOpenedErr: ?SqliteError = .None
-	var i: I64 = 0
-	for i < candidates.Len() {
-		let cand = candidates[i]
-		if tried != "" {
-			tried = tried + ", "
-		}
-		tried = tried + cand
-		if let .Some(handle) = DynOpen(cand) {
-			match LoadApiFromHandle(handle, cand) {
-				.Ok(api) => {
-					if cacheDefault {
-						// SAFETY: caller holds the loader lock serializing access to global library state.
-						unsafe {
-							gDefaultApi = .Some(api)
-						}
-					}
-					return .Ok(api)
-				}
-				.Err(err) => {
-					// Freshly opened handle failed symbol resolution: close it, never publish.
-					DynClose(handle)
-					if let .None = firstOpenedErr {
-						firstOpenedErr = .Some(err)
-					}
-				}
-			}
-		}
-		i += 1
-	}
-	if let .Some(err) = firstOpenedErr {
-		return .Err(SqliteError.New(err.code, err.message + " (tried: " + tried + ")"))
-	}
-	.Err(SqliteError.New(ERR_LIBRARY_NOT_FOUND, "unable to load SQLite3 shared library (tried: " + tried + "); set LIN_SQLITE_LIB or install sqlite3"))
-}
-
-/// Caller must hold the loader lock.
-fun LoadApiLocked(overridePath: String) -> ^SqliteApi ! SqliteError {
-	if overridePath == "" {
-		// SAFETY: caller holds the loader lock serializing access to global library state.
-		if let .Some(cached) = unsafe gDefaultApi {
-			return .Ok(cached)
-		}
-		return LoadApiFromCandidatesLocked(CandidateLibraryPaths(""), true)
-	}
-	LoadApiFromCandidatesLocked(CandidateLibraryPaths(overridePath), false)
+fun SqliteRegistry() -> dynload.SafeRegistry[^SqliteApi] {
+	// SAFETY: Returns the immutable global SafeRegistry handle; all mutations are synchronized internally.
+	unsafe gSqliteRegistry
 }
 
 /// Loads the SQLite3 shared library (using cached default when `overridePath` is empty).
 pub fun LoadApi(overridePath: String) -> ^SqliteApi ! SqliteError {
-	AcquireLoadLock()
-	defer {
-		ReleaseLoadLock()
+	let reg = SqliteRegistry()
+	if overridePath == "" {
+		if let .Some(cached) = reg.Current() {
+			return .Ok(cached)
+		}
+		return match reg.LoadCandidates(CandidateLibraryPaths(""), LoadApiFromHandle) {
+			.Ok(api) => .Ok(api)
+			.Err(err) => .Err(MapDynError(err))
+		}
 	}
-	LoadApiLocked(overridePath)
+	let handle = match dynload.Open(overridePath) {
+		.Ok(h) => h
+		.Err(err) => return .Err(MapDynError(err))
+	}
+	match LoadApiFromHandle(handle, overridePath) {
+		.Ok(api) => .Ok(api)
+		.Err(err) => {
+			dynload.Close(handle)
+			.Err(MapDynError(err))
+		}
+	}
 }
 
 /// Explicitly loads the SQLite3 shared library from `path` and sets it as the default backend.
 pub fun LoadLibraryFrom(path: String) -> Unit ! SqliteError {
-	AcquireLoadLock()
-	defer {
-		ReleaseLoadLock()
+	let reg = SqliteRegistry()
+	let res = if path == "" {
+		reg.LoadCandidates(CandidateLibraryPaths(""), LoadApiFromHandle)
+	} else {
+		reg.LoadFrom(path, LoadApiFromHandle)
 	}
-	// Always open a fresh uncached handle: reusing the cached ^SqliteApi would retire
-	// the handle that remains active as the new default. Explicit non-empty paths resolve
-	// exclusively to that path; empty path searches env/default candidates.
-	let api = try LoadApiFromCandidatesLocked(CandidateLibraryPaths(path), false)
-	// SAFETY: caller holds the loader lock serializing access to global library state.
-	let prev = unsafe gDefaultApi
-	unsafe {
-		gDefaultApi = .Some(api)
+	match res {
+		.Ok(_) => .Ok(.())
+		.Err(err) => .Err(MapDynError(err))
 	}
-	if let .Some(old) = prev {
-		// Never dlclose a replaced handle while callers may still hold cached function
-		// pointers; retain it for process lifetime and let the OS reclaim at exit.
-		RetireHandle(old.handle)
-	}
-	.Ok(.())
 }
 
 /// Returns `true` if a usable SQLite3 shared library can be loaded on this machine.
 pub fun IsAvailable() -> Bool {
-	AcquireLoadLock()
-	defer {
-		ReleaseLoadLock()
-	}
-	match LoadApiLocked("") {
+	match LoadApi("") {
 		.Ok(_) => true
 		.Err(_) => false
 	}
@@ -475,15 +280,7 @@ pub fun IsAvailable() -> Bool {
 
 /// Returns the library name/path that was loaded, or `""` if not loaded yet.
 pub fun LoadedLibraryPath() -> String {
-	AcquireLoadLock()
-	defer {
-		ReleaseLoadLock()
-	}
-	// SAFETY: caller holds the loader lock serializing access to global library state.
-	match unsafe gDefaultApi {
-		.Some(api) => api.path
-		.None => ""
-	}
+	SqliteRegistry().CurrentPath()
 }
 
 /// Returns the runtime SQLite3 library version string (e.g. `"3.46.1"`).
