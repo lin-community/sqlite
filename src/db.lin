@@ -6,6 +6,7 @@ import std.ffi as sffi
 
 // SQLITE_TRANSIENT tells SQLite to make its own private copy of text/blob data immediately.
 const SQLITE_TRANSIENT: ISize = -1
+const MAX_SQLITE_BIND_LEN: I64 = 2147483647
 
 struct DbState {
 	api: ^SqliteApi
@@ -203,6 +204,9 @@ def Database {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot prepare on a closed database"))
 		}
+		if sql.Len() > MAX_SQLITE_BIND_LEN {
+			return .Err(SqliteError.WithContext(SQLITE_TOOBIG, SQLITE_TOOBIG, "SQL length exceeds SQLite 32-bit byte limit", ""))
+		}
 		// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 		let csql = match unsafe sffi.ToCString(sql) {
 			.Some(p) => p
@@ -395,6 +399,12 @@ def Statement {
 			return
 		}
 		self.state.metaLoaded = true
+		if self.db.IsClosed() {
+			self.state.columnCount = 0
+			self.state.columns = []
+			self.state.colIndex = [:]
+			return
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => {
@@ -437,6 +447,9 @@ def Statement {
 	/// Returns the number of SQL bind parameters in this prepared statement.
 
 	pub fun BindParameterCount(self) -> I32 {
+		if self.db.IsClosed() {
+			return 0
+		}
 		match self.state.handle {
 			.Some(h) => self.db.state.api.CallBindParameterCount(h)
 			.None => 0
@@ -446,6 +459,9 @@ def Statement {
 	/// Returns the 1-based index of a named parameter (e.g. `":name"`, `"@id"`, `"$val"`), or `0` if not found.
 
 	pub fun BindParameterIndex(self, name: String) -> I32 {
+		if self.db.IsClosed() {
+			return 0
+		}
 		match self.state.handle {
 			.Some(h) => {
 				// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
@@ -466,6 +482,9 @@ def Statement {
 	/// Binds `NULL` to the 1-based parameter `index`.
 
 	pub fun BindNull(self, index: I32) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
@@ -480,6 +499,9 @@ def Statement {
 	/// Binds a 32-bit integer to the 1-based parameter `index`.
 
 	pub fun BindInt(self, index: I32, value: I32) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
@@ -494,6 +516,9 @@ def Statement {
 	/// Binds a 64-bit integer to the 1-based parameter `index`.
 
 	pub fun BindI64(self, index: I32, value: I64) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
@@ -508,6 +533,9 @@ def Statement {
 	/// Binds a 64-bit IEEE-754 floating-point number to the 1-based parameter `index`.
 
 	pub fun BindF64(self, index: I32, value: F64) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
@@ -522,9 +550,20 @@ def Statement {
 	/// Binds a UTF-8 `String` to the 1-based parameter `index`.
 
 	pub fun BindText(self, index: I32, value: String) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		if value.Len() > MAX_SQLITE_BIND_LEN {
+			return .Err(SqliteError.WithContext(
+				SQLITE_TOOBIG,
+				SQLITE_TOOBIG,
+				"text length exceeds SQLite 32-bit byte limit",
+				self.state.sql,
+			))
 		}
 		var rc: I32 = SQLITE_OK
 		if value.Len() == 0 {
@@ -547,9 +586,20 @@ def Statement {
 	/// Binds a binary byte list (`List[U8]`) to the 1-based parameter `index`.
 
 	pub fun BindBlob(self, index: I32, value: List[U8]) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		if value.Len() > MAX_SQLITE_BIND_LEN {
+			return .Err(SqliteError.WithContext(
+				SQLITE_TOOBIG,
+				SQLITE_TOOBIG,
+				"blob length exceeds SQLite 32-bit byte limit",
+				self.state.sql,
+			))
 		}
 		var rc: I32 = SQLITE_OK
 		if value.Len() == 0 {
@@ -610,6 +660,9 @@ def Statement {
 	/// Evaluates the next step of the prepared statement (`SQLITE_ROW` -> `.Row`, `SQLITE_DONE` -> `.Done`).
 
 	pub fun Step(self) -> StepResult ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot step a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot step a finalized statement"))
@@ -639,6 +692,9 @@ def Statement {
 	/// Resets the prepared statement back to its initial state so it can be re-executed.
 
 	pub fun Reset(self) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot reset a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot reset a finalized statement"))
@@ -655,6 +711,9 @@ def Statement {
 	/// Resets all bound parameters back to `NULL`.
 
 	pub fun ClearBindings(self) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot clear bindings on a statement whose database is closed"))
+		}
 		let h = match self.state.handle {
 			.Some(ptr) => ptr
 			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot clear bindings on a finalized statement"))
@@ -700,6 +759,9 @@ def Statement {
 	/// Returns the storage class of column `col` (0-based) in the current row.
 
 	pub fun ColumnType(self, col: I32) -> ColumnType {
+		if self.db.IsClosed() {
+			return .Null
+		}
 		match self.state.handle {
 			.Some(h) => ColumnType.FromRaw(self.db.state.api.CallColumnType(h, col))
 			.None => .Null
@@ -746,6 +808,9 @@ def Statement {
 	/// Reads column `col` (0-based) as a 32-bit integer.
 
 	pub fun ColumnInt(self, col: I32) -> I32 {
+		if self.db.IsClosed() {
+			return 0
+		}
 		match self.state.handle {
 			.Some(h) => self.db.state.api.CallColumnInt(h, col)
 			.None => 0
@@ -755,6 +820,9 @@ def Statement {
 	/// Reads column `col` (0-based) as a 64-bit integer.
 
 	pub fun ColumnI64(self, col: I32) -> I64 {
+		if self.db.IsClosed() {
+			return 0
+		}
 		match self.state.handle {
 			.Some(h) => self.db.state.api.CallColumnInt64(h, col)
 			.None => 0
@@ -764,6 +832,9 @@ def Statement {
 	/// Reads column `col` (0-based) as a 64-bit floating-point number.
 
 	pub fun ColumnF64(self, col: I32) -> F64 {
+		if self.db.IsClosed() {
+			return 0.0
+		}
 		match self.state.handle {
 			.Some(h) => self.db.state.api.CallColumnDouble(h, col)
 			.None => 0.0
@@ -773,6 +844,9 @@ def Statement {
 	/// Reads column `col` (0-based) as a UTF-8 `String`.
 
 	pub fun ColumnText(self, col: I32) -> String {
+		if self.db.IsClosed() {
+			return ""
+		}
 		match self.state.handle {
 			.Some(h) => {
 				let ptrOpt = self.db.state.api.CallColumnText(h, col)
@@ -793,16 +867,19 @@ def Statement {
 	/// Reads column `col` (0-based) as a raw byte list (`List[U8]`).
 
 	pub fun ColumnBlob(self, col: I32) -> List[U8] {
-		let out: List[U8] = []
+		if self.db.IsClosed() {
+			return []
+		}
 		match self.state.handle {
 			.Some(h) => {
 				let ptrOpt = self.db.state.api.CallColumnBlob(h, col)
 				let n = self.db.state.api.CallColumnBytes(h, col) as I64
 				if n <= 0 {
-					return out
+					return []
 				}
 				match ptrOpt {
 					.Some(raw) => {
+						let out: List[U8] = List[U8].WithCapacity(n)
 						let bytes = raw as *U8
 						var i: I64 = 0
 						for i < n {
@@ -812,10 +889,10 @@ def Statement {
 						}
 						out
 					}
-					.None => out
+					.None => []
 				}
 			}
-			.None => out
+			.None => []
 		}
 	}
 
@@ -834,6 +911,9 @@ def Statement {
 	/// Materializes all columns of the current row into a `Row`.
 
 	pub fun ReadRow(self) -> Row {
+		if self.db.IsClosed() {
+			return Row{ columns: []; values: [] }
+		}
 		match self.state.handle {
 			.Some(_) => {}
 			.None => {

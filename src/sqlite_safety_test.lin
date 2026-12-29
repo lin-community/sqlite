@@ -1,0 +1,401 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestSqliteDoubleCloseAndUseAfterCloseFailClosed(t: ^testing.Test) {
+	if !IsAvailable() {
+		return
+	}
+
+	let db = t.AssertOk(Database.OpenMemory())
+	t.AssertOk(db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);"))
+	let stmt = t.AssertOk(db.Prepare("INSERT INTO t (name) VALUES (?)"))
+
+	// Close parent DB twice -> idempotent, never segfaults!
+	t.AssertOk(db.Close())
+	t.Assert(db.IsClosed())
+	t.AssertOk(db.Close())
+
+	// Every Database operation after Close MUST fail closed with ERR_DATABASE_CLOSED or safe zero/false.
+	match db.Exec("SELECT 1") {
+		.Ok(_) => t.Fail("Exec after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.Prepare("SELECT 1") {
+		.Ok(_) => t.Fail("Prepare after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.Execute("INSERT INTO t (name) VALUES (?)", [.Text("x")]) {
+		.Ok(_) => t.Fail("Execute after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.Query("SELECT * FROM t", []) {
+		.Ok(_) => t.Fail("Query after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.QueryOne("SELECT * FROM t", []) {
+		.Ok(_) => t.Fail("QueryOne after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.Begin() {
+		.Ok(_) => t.Fail("Begin after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.BeginWith(.Immediate) {
+		.Ok(_) => t.Fail("BeginWith after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.Commit() {
+		.Ok(_) => t.Fail("Commit after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.Rollback() {
+		.Ok(_) => t.Fail("Rollback after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match db.SetBusyTimeout(1000) {
+		.Ok(_) => t.Fail("SetBusyTimeout after Close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	t.Assert(!db.InTransaction())
+	t.Equal(db.Changes(), 0)
+	t.Equal(db.LastInsertRowId(), 0)
+
+	// Unfinalized Statement whose parent DB was closed MUST fail closed with ERR_DATABASE_CLOSED,
+	// never dereferencing a zombie handle, and Finalize() must still cleanly free it (idempotently)!
+	match stmt.BindNull(1) {
+		.Ok(_) => t.Fail("BindNull after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.BindInt(1, 7) {
+		.Ok(_) => t.Fail("BindInt after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.BindI64(1, 7) {
+		.Ok(_) => t.Fail("BindI64 after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.BindF64(1, 1.5) {
+		.Ok(_) => t.Fail("BindF64 after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.BindText(1, "boom") {
+		.Ok(_) => t.Fail("BindText after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.BindBlob(1, [1u8, 2u8]) {
+		.Ok(_) => t.Fail("BindBlob after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.Step() {
+		.Ok(_) => t.Fail("Step after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.Reset() {
+		.Ok(_) => t.Fail("Reset after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	match stmt.ClearBindings() {
+		.Ok(_) => t.Fail("ClearBindings after parent DB close must fail")
+		.Err(e) => t.Equal(e.code, ERR_DATABASE_CLOSED)
+	}
+	t.Equal(stmt.BindParameterCount(), 0)
+	t.Equal(stmt.ColumnText(0), "")
+	t.Equal(stmt.ColumnBlob(0).Len(), 0)
+	t.Equal(stmt.ReadRow().Len(), 0)
+
+	// Double Finalize succeeds cleanly and releases SQLite zombie connection.
+	t.AssertOk(stmt.Finalize())
+	t.Assert(stmt.IsFinalized())
+	t.AssertOk(stmt.Finalize())
+
+	// Also test finalized Statement on an OPEN database.
+	let db2 = t.AssertOk(Database.OpenMemory())
+	defer {
+		_ = db2.Close()
+	}
+	let s2 = t.AssertOk(db2.Prepare("SELECT ?"))
+	t.AssertOk(s2.Finalize())
+	t.AssertOk(s2.Finalize())
+	match s2.BindText(1, "x") {
+		.Ok(_) => t.Fail("BindText on finalized stmt must fail")
+		.Err(e) => t.Equal(e.code, ERR_STATEMENT_FINALIZED)
+	}
+	match s2.Reset() {
+		.Ok(_) => t.Fail("Reset on finalized stmt must fail")
+		.Err(e) => t.Equal(e.code, ERR_STATEMENT_FINALIZED)
+	}
+	match s2.ClearBindings() {
+		.Ok(_) => t.Fail("ClearBindings on finalized stmt must fail")
+		.Err(e) => t.Equal(e.code, ERR_STATEMENT_FINALIZED)
+	}
+}
+
+@Test
+fun TestSqliteSqlInjectionBindingImmunityAndNulPreservation(t: ^testing.Test) {
+	if !IsAvailable() {
+		return
+	}
+
+	let db = t.AssertOk(Database.OpenMemory())
+	defer {
+		_ = db.Close()
+	}
+	t.AssertOk(db.Exec("CREATE TABLE secrets (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, raw BLOB NOT NULL);"))
+
+	let payloads = [
+		"'; DROP TABLE secrets; --",
+		"admin' OR '1'='1",
+		#""\; UNION SELECT name FROM sqlite_master; --"#,
+		"line1\nline2\r\n; DELETE FROM secrets;",
+		"before\0; DROP TABLE secrets;\0after",
+	]
+
+	for p in payloads {
+		let blobBytes = List[U8].WithCapacity(p.Len() + 2)
+		blobBytes.Push(0x00u8)
+		blobBytes.AppendSlice(p.Bytes())
+		blobBytes.Push(0x00u8)
+		t.Equal(
+			t.AssertOk(db.Execute("INSERT INTO secrets (label, raw) VALUES (?, ?)", [.Text(p), .Blob(blobBytes)])),
+			1,
+		)
+	}
+
+	// Table must still exist with all rows intact and verbatim payloads (including embedded NUL bytes!).
+	let rows = t.AssertOk(db.Query("SELECT label, raw FROM secrets ORDER BY id ASC", []))
+	t.Equal(rows.Len(), payloads.Len(), "table integrity preserved against SQL injection payloads")
+	for i in 0..payloads.Len() {
+		let expected = payloads[i]
+		match rows[i].GetText(0) {
+			.Some(gotText) => {
+				t.Equal(gotText.Len(), expected.Len(), "bound text length preserved (including embedded NUL)")
+				t.Equal(gotText, expected, "bound text verbatim match")
+			}
+			.None => t.Fail("expected TEXT column")
+		}
+		match rows[i].GetBlob(1) {
+			.Some(gotBlob) => {
+				t.Equal(gotBlob.Len(), expected.Len() + 2, "bound blob length preserved")
+				t.Equal(gotBlob[0], 0x00u8)
+				t.Equal(gotBlob[gotBlob.Len() - 1], 0x00u8)
+			}
+			.None => t.Fail("expected BLOB column")
+		}
+	}
+
+	// Parameterized WHERE lookup with injection string must NOT match other rows.
+	let probe = t.AssertOk(db.Query("SELECT id FROM secrets WHERE label = ?", [.Text("' OR 1=1 --")]))
+	t.Equal(probe.Len(), 0, "SQLi predicate must match 0 rows")
+}
+
+@Test
+fun TestSqliteRollbackAtomicityAndLargeBlobRoundTripOnDisk(t: ^testing.Test) {
+	if !IsAvailable() {
+		return
+	}
+
+	let dir = t.TempDir()
+	let dbPath = dir + "/atomicity_blobs.db"
+
+	let db = t.AssertOk(Database.Open(dbPath))
+	t.AssertOk(db.Exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, data BLOB);"))
+
+	// Seed 1 committed row.
+	t.Equal(t.AssertOk(db.Execute("INSERT INTO blobs (name, data) VALUES (?, ?)", [.Text("seed"), .Blob([])])), 1)
+
+	// Multi-statement Transaction that fails on statement #3 MUST roll back statements #1 and #2 atomically!
+	let res = Transaction[I64](db) { tx =>
+		_ = try tx.Execute("INSERT INTO blobs (name, data) VALUES (?, ?)", [.Text("partial_1"), .Blob([1u8, 2u8])])
+		_ = try tx.Execute("INSERT INTO blobs (name, data) VALUES (?, ?)", [.Text("partial_2"), .Blob([3u8, 4u8])])
+		tx.Execute("INSERT INTO blobs (name, data) VALUES (?, ?)", [.Text("seed"), .Blob([5u8])])
+	}
+	// Trigger UNIQUE constraint violation on "seed"
+	t.Assert(res.IsErr(), "expected UNIQUE violation inside transaction")
+	t.Assert(!db.InTransaction(), "transaction must be rolled back")
+
+	// Empty blob (distinct from NULL) + 128 KiB large patterned binary blob round-trip.
+	let largeSize: I64 = 131_072
+	let largeBlob = List[U8].WithCapacity(largeSize)
+	for i in 0..largeSize {
+		largeBlob.Push((i * 73 + 19 & 0xFF) as U8)
+	}
+	t.Equal(t.AssertOk(db.Execute("INSERT INTO blobs (name, data) VALUES (?, ?)", [.Text("null_blob"), .Null])), 1)
+	t.Equal(
+		t.AssertOk(db.Execute("INSERT INTO blobs (name, data) VALUES (?, ?)", [.Text("large_128k"), .Blob(largeBlob)])),
+		1,
+	)
+	t.AssertOk(db.Close())
+
+	// Re-open fresh from disk to verify persistence + rollback atomicity!
+	let reopened = t.AssertOk(Database.Open(dbPath))
+	defer {
+		_ = reopened.Close()
+	}
+	let countRow = t.AssertOk(reopened.QueryOne("SELECT COUNT(*) FROM blobs", []))
+	match countRow {
+		.Some(r) => t.Equal(r.GetInt(0) ?? -1, 3, "only 3 committed rows persisted; rolled-back rows absent")
+		.None => t.Fail("expected COUNT(*) row")
+	}
+
+	// Verify empty blob is BLOB (not NULL)
+	let emptyRow = t.AssertOk(reopened.QueryOne("SELECT data FROM blobs WHERE name = ?", [.Text("seed")]))
+	match emptyRow {
+		.Some(r) => {
+			t.Assert(!r.IsNull(0), "empty blob must not be NULL")
+			match r.GetBlob(0) {
+				.Some(b) => t.Equal(b.Len(), 0, "empty blob length 0")
+				.None => t.Fail("expected empty blob Value.Blob")
+			}
+		}
+		.None => t.Fail("expected seed row")
+	}
+
+	// Verify NULL blob is NULL
+	let nullRow = t.AssertOk(reopened.QueryOne("SELECT data FROM blobs WHERE name = ?", [.Text("null_blob")]))
+	match nullRow {
+		.Some(r) => t.Assert(r.IsNull(0), "NULL blob must remain NULL")
+		.None => t.Fail("expected null_blob row")
+	}
+
+	// Verify 128 KiB large blob byte-for-byte!
+	let largeRow = t.AssertOk(reopened.QueryOne("SELECT data FROM blobs WHERE name = ?", [.Text("large_128k")]))
+	match largeRow {
+		.Some(r) => match r.GetBlob(0) {
+			.Some(got) => {
+				t.Equal(got.Len(), largeSize, "128 KiB blob length mismatch")
+				t.Assert(got.AsSlice() == largeBlob.AsSlice(), "128 KiB blob byte-for-byte mismatch")
+			}
+			.None => t.Fail("expected 128 KiB blob")
+		}
+		.None => t.Fail("expected large_128k row")
+	}
+}
+
+@Test
+fun TestSqliteWal8CoroutineConcurrentReadWriteRaceStress(t: ^testing.Test) {
+	if !IsAvailable() {
+		return
+	}
+
+	let dir = t.TempDir()
+	let dbPath = dir + "/wal_stress.db"
+
+	// Initialize database in WAL mode with busy timeout.
+	let setupDb = t.AssertOk(Database.Open(dbPath))
+	t.AssertOk(setupDb.SetBusyTimeout(10000))
+	t.AssertOk(setupDb.Exec("PRAGMA journal_mode = WAL;"))
+	t.AssertOk(setupDb.Exec("PRAGMA synchronous = NORMAL;"))
+	t.AssertOk(setupDb.Exec("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, worker INTEGER NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL);"))
+	t.AssertOk(setupDb.Close())
+
+	// Spawn 4 writer coroutines + 4 reader coroutines = 8 concurrent coroutines under --race.
+	let writerTasks: List[Task[I64]] = []
+	for w in 0..4 {
+		let wid = w
+		let path = dbPath
+		writerTasks.Push(spawn {
+			let db = match Database.Open(path) {
+				.Ok(d) => d
+				.Err(_) => return -1
+			}
+			defer {
+				_ = db.Close()
+			}
+			if let .Err(_) = db.SetBusyTimeout(10000) {
+				return -2
+			}
+			var inserted: I64 = 0
+			for seq in 0..15 {
+				let res = db.BeginWith(.Immediate)
+				if let .Err(_) = res {
+					return -3
+				}
+				let ex = db.Execute(
+					"INSERT INTO events (worker, seq, payload) VALUES (?, ?, ?)",
+					[
+						.Integer(wid),
+						.Integer(seq),
+						.Text("w" + wid.ToString() + ":" + seq.ToString()),
+					],
+				)
+				match ex {
+					.Ok(_) => {
+						if let .Err(_) = db.Commit() {
+							_ = db.Rollback()
+							return -4
+						}
+						inserted += 1
+					}
+					.Err(_) => {
+						_ = db.Rollback()
+						return -5
+					}
+				}
+			}
+			inserted
+		})
+	}
+
+	let readerTasks: List[Task[I64]] = []
+	for r in 0..4 {
+		let path = dbPath
+		readerTasks.Push(spawn {
+			let db = match Database.Open(path) {
+				.Ok(d) => d
+				.Err(_) => return -1
+			}
+			defer {
+				_ = db.Close()
+			}
+			if let .Err(_) = db.SetBusyTimeout(10000) {
+				return -2
+			}
+			var reads: I64 = 0
+			var lastCount: I64 = 0
+			for _ in 0..25 {
+				match db.QueryOne("SELECT COUNT(*) FROM events", []) {
+					.Ok(.Some(row)) => {
+						let cnt = row.GetInt(0) ?? -1
+						if cnt < lastCount {
+							return -3 // Monotonicity violated!
+						}
+						lastCount = cnt
+						reads += 1
+					}
+					_ => return -4
+				}
+			}
+			reads
+		})
+	}
+
+	var totalWritten: I64 = 0
+	for tk in writerTasks {
+		let n = tk.Join()
+		t.Equal(n, 15, "each writer coroutine must insert 15 rows cleanly")
+		totalWritten += n
+	}
+	var totalReads: I64 = 0
+	for tk in readerTasks {
+		let n = tk.Join()
+		t.Equal(n, 25, "each reader coroutine must complete 25 monotonic reads")
+		totalReads += n
+	}
+	t.Equal(totalWritten, 60)
+	t.Equal(totalReads, 100)
+
+	// Verify final exact row count and distinct worker counts.
+	let verifyDb = t.AssertOk(Database.Open(dbPath))
+	defer {
+		_ = verifyDb.Close()
+	}
+	match t.AssertOk(verifyDb.QueryOne("SELECT COUNT(*), COUNT(DISTINCT worker) FROM events", [])) {
+		.Some(row) => {
+			t.Equal(row.GetInt(0) ?? -1, 60, "all 60 WAL concurrent inserts committed")
+			t.Equal(row.GetInt(1) ?? -1, 4, "all 4 writers represented")
+		}
+		.None => t.Fail("expected summary row")
+	}
+}
