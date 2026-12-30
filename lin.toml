@@ -8,4 +8,4 @@ license = "Apache-2.0"
 lin = ">=0.22.0-rc.1"
 
 [dependencies]
-"lin-community/dynload" = ">=0.1.5"
+"lin-community/dynload" = ">=0.1.7"

@@ -1,0 +1,558 @@
+//! High-level SQLite3 `Statement` wrapper methods.
+
+import core.alloc
+import core.ffi
+import std.ffi as sffi
+
+def Statement {
+	/// Drops cached column metadata so the next metadata access refetches it.
+	///
+	/// Never mutates previously returned lists/maps: rows keep their own snapshot.
+	fun InvalidateMeta(self) {
+		self.state.metaLoaded = false
+		self.state.columnCount = 0
+		self.state.columns = []
+		self.state.colIndex = [:]
+	}
+
+	/// Resolves the column count, column names, and exact-name column index map once
+	/// per statement execution, avoiding per-row `sqlite3_column_name` FFI calls.
+	fun EnsureMeta(self) {
+		if self.state.metaLoaded {
+			return
+		}
+		self.state.metaLoaded = true
+		if self.db.IsClosed() {
+			self.state.columnCount = 0
+			self.state.columns = []
+			self.state.colIndex = [:]
+			return
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => {
+				self.state.columnCount = 0
+				self.state.columns = []
+				self.state.colIndex = [:]
+				return
+			}
+		}
+		let count = self.db.state.api.CallColumnCount(h)
+		let cols: List[String] = List[String].WithCapacity(count as I64)
+		let idx: Map[String, I64] = [:]
+		var i: I32 = 0
+		for i < count {
+			let name = match self.db.state.api.CallColumnName(h, i) {
+				// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
+				.Some(ptr) => unsafe sffi.StringFromC(ptr)
+				.None => ""
+			}
+			cols.Push(name)
+			// First occurrence wins, matching the linear scan order of Row.GetByName.
+			if !idx.Has(name) {
+				idx.Set(name, i as I64)
+			}
+			i += 1
+		}
+		self.state.columnCount = count
+		self.state.columns = cols
+		self.state.colIndex = idx
+	}
+
+	/// Returns `true` if this statement has already been finalized.
+	pub fun IsFinalized(self) -> Bool {
+		match self.state.handle {
+			.Some(_) => false
+			.None => true
+		}
+	}
+
+	/// Returns the number of SQL bind parameters in this prepared statement.
+
+	pub fun BindParameterCount(self) -> I32 {
+		if self.db.IsClosed() {
+			return 0
+		}
+		match self.state.handle {
+			.Some(h) => self.db.state.api.CallBindParameterCount(h)
+			.None => 0
+		}
+	}
+
+	/// Returns the 1-based index of a named parameter (e.g. `":name"`, `"@id"`, `"$val"`), or `0` if not found.
+
+	pub fun BindParameterIndex(self, name: String) -> I32 {
+		if self.db.IsClosed() {
+			return 0
+		}
+		match self.state.handle {
+			.Some(h) => {
+				// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
+				let cname = match unsafe sffi.ToCString(name) {
+					.Some(p) => p
+					.None => return 0
+				}
+				defer {
+					// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
+					unsafe alloc.Free(cname)
+				}
+				self.db.state.api.CallBindParameterIndex(h, cname)
+			}
+			.None => 0
+		}
+	}
+
+	/// Binds `NULL` to the 1-based parameter `index`.
+
+	pub fun BindNull(self, index: I32) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		let rc = self.db.state.api.CallBindNull(h, index)
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Binds a 32-bit integer to the 1-based parameter `index`.
+
+	pub fun BindInt(self, index: I32, value: I32) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		let rc = self.db.state.api.CallBindInt(h, index, value)
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Binds a 64-bit integer to the 1-based parameter `index`.
+
+	pub fun BindI64(self, index: I32, value: I64) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		let rc = self.db.state.api.CallBindInt64(h, index, value)
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Binds a 64-bit IEEE-754 floating-point number to the 1-based parameter `index`.
+
+	pub fun BindF64(self, index: I32, value: F64) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		let rc = self.db.state.api.CallBindDouble(h, index, value)
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Binds a UTF-8 `String` to the 1-based parameter `index`.
+
+	pub fun BindText(self, index: I32, value: String) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		if value.Len() > MAX_SQLITE_BIND_LEN {
+			return .Err(SqliteError.WithContext(
+				SQLITE_TOOBIG,
+				SQLITE_TOOBIG,
+				"text length exceeds SQLite 32-bit byte limit",
+				self.state.sql,
+			))
+		}
+		var rc: I32 = SQLITE_OK
+		if value.Len() == 0 {
+			// Pass a non-null empty C string pointer so SQLite binds "" instead of NULL.
+			let emptyPtr: ?*U8 = .Some(ffi.CStr("") as *U8)
+			rc = self.db.state.api.CallBindText(h, index, emptyPtr, 0, SQLITE_TRANSIENT)
+		} else {
+			fixed (value) {
+				// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
+				let textPtr: ?*U8 = .Some(unsafe value.AsPtr())
+				rc = self.db.state.api.CallBindText(h, index, textPtr, value.Len() as I32, SQLITE_TRANSIENT)
+			}
+		}
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Binds a binary byte list (`List[U8]`) to the 1-based parameter `index`.
+
+	pub fun BindBlob(self, index: I32, value: List[U8]) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot bind on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot bind on a finalized statement"))
+		}
+		if value.Len() > MAX_SQLITE_BIND_LEN {
+			return .Err(SqliteError.WithContext(
+				SQLITE_TOOBIG,
+				SQLITE_TOOBIG,
+				"blob length exceeds SQLite 32-bit byte limit",
+				self.state.sql,
+			))
+		}
+		var rc: I32 = SQLITE_OK
+		if value.Len() == 0 {
+			// Pass a non-null pointer with length 0 so SQLite binds an empty BLOB (X'') instead of NULL.
+			let emptyPtr: ?*ffi.CVoid = .Some(ffi.CStr("") as *ffi.CVoid)
+			rc = self.db.state.api.CallBindBlob(h, index, emptyPtr, 0, SQLITE_TRANSIENT)
+		} else {
+			fixed (value) {
+				// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
+				let blobPtr: ?*ffi.CVoid = .Some((unsafe value.AsPtr()) as *ffi.CVoid)
+				rc = self.db.state.api.CallBindBlob(h, index, blobPtr, value.Len() as I32, SQLITE_TRANSIENT)
+			}
+		}
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Binds a dynamically-typed `Value` to the 1-based parameter `index`.
+
+	pub fun BindValue(self, index: I32, value: Value) -> Unit ! SqliteError {
+		match value {
+			.Null => self.BindNull(index)
+			.Integer(v) => self.BindI64(index, v)
+			.Float(v) => self.BindF64(index, v)
+			.Text(s) => self.BindText(index, s)
+			.Blob(b) => self.BindBlob(index, b)
+		}
+	}
+
+	/// Binds all `Value` entries positionally starting at parameter index 1.
+
+	pub fun BindAll(self, params: List[Value]) -> Unit ! SqliteError {
+		var i: I64 = 0
+		for i < params.Len() {
+			try self.BindValue((i + 1) as I32, params[i])
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Binds a `Value` by parameter name (e.g. `":name"`, `"@age"`, `"$key"`).
+
+	pub fun BindNamed(self, name: String, value: Value) -> Unit ! SqliteError {
+		let idx = self.BindParameterIndex(name)
+		if idx <= 0 {
+			return .Err(SqliteError.WithContext(
+				ERR_INVALID_PARAMETER,
+				ERR_INVALID_PARAMETER,
+				"unknown bind parameter: " + name,
+				self.state.sql,
+			))
+		}
+		self.BindValue(idx, value)
+	}
+
+	/// Evaluates the next step of the prepared statement (`SQLITE_ROW` -> `.Row`, `SQLITE_DONE` -> `.Done`).
+
+	pub fun Step(self) -> StepResult ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot step a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot step a finalized statement"))
+		}
+		if !self.state.executionStarted {
+			self.state.executionStarted = true
+			// The first step of an execution may auto-reprepare the statement after
+			// a schema change, so discard metadata cached before this step.
+			self.InvalidateMeta()
+		}
+		let rc = self.db.state.api.CallStep(h)
+		if rc == SQLITE_ROW {
+			return .Ok(.Row)
+		}
+		if rc == SQLITE_DONE {
+			self.state.executionStarted = false
+			// SQLite returns SQLITE_MISUSE if stepped again after DONE without a reset;
+			// reset to initial state (bindings preserved) so a direct next Step re-executes.
+			_ = self.db.state.api.CallReset(h)
+			return .Ok(.Done)
+		}
+		self.state.executionStarted = false
+		self.InvalidateMeta()
+		.Err(self.db.LastError(rc, self.state.sql))
+	}
+
+	/// Resets the prepared statement back to its initial state so it can be re-executed.
+
+	pub fun Reset(self) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot reset a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot reset a finalized statement"))
+		}
+		let rc = self.db.state.api.CallReset(h)
+		self.state.executionStarted = false
+		self.InvalidateMeta()
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Resets all bound parameters back to `NULL`.
+
+	pub fun ClearBindings(self) -> Unit ! SqliteError {
+		if self.db.IsClosed() {
+			return .Err(SqliteError.New(ERR_DATABASE_CLOSED, "cannot clear bindings on a statement whose database is closed"))
+		}
+		let h = match self.state.handle {
+			.Some(ptr) => ptr
+			.None => return .Err(SqliteError.New(ERR_STATEMENT_FINALIZED, "cannot clear bindings on a finalized statement"))
+		}
+		let rc = self.db.state.api.CallClearBindings(h)
+		if rc != SQLITE_OK {
+			return .Err(self.db.LastError(rc, self.state.sql))
+		}
+		.Ok(.())
+	}
+
+	/// Destroys the prepared statement and releases native SQLite resources.
+	/// Calling `Finalize()` more than once is a safe no-op.
+
+	pub fun Finalize(self) -> Unit ! SqliteError {
+		match self.state.handle {
+			.Some(h) => {
+				let rc = self.db.state.api.CallFinalize(h)
+				self.state.handle = .None
+				self.state.executionStarted = false
+				self.InvalidateMeta()
+				if rc != SQLITE_OK {
+					return .Err(self.db.LastError(rc, self.state.sql))
+				}
+				.Ok(.())
+			}
+			.None => .Ok(.())
+		}
+	}
+
+	/// Returns the number of columns in the result set of this prepared statement.
+
+	pub fun ColumnCount(self) -> I32 {
+		match self.state.handle {
+			.Some(_) => {
+				self.EnsureMeta()
+				self.state.columnCount
+			}
+			.None => 0
+		}
+	}
+
+	/// Returns the storage class of column `col` (0-based) in the current row.
+
+	pub fun ColumnType(self, col: I32) -> ColumnType {
+		if self.db.IsClosed() {
+			return .Null
+		}
+		match self.state.handle {
+			.Some(h) => ColumnType.FromRaw(self.db.state.api.CallColumnType(h, col))
+			.None => .Null
+		}
+	}
+
+	/// Returns `true` if column `col` (0-based) in the current row is `SQL NULL`.
+
+	pub fun ColumnIsNull(self, col: I32) -> Bool {
+		match self.ColumnType(col) {
+			.Null => true
+			_ => false
+		}
+	}
+
+	/// Returns the name of column `col` (0-based).
+
+	pub fun ColumnName(self, col: I32) -> String {
+		match self.state.handle {
+			.Some(_) => {
+				self.EnsureMeta()
+				if col < 0 || col as I64 >= self.state.columns.Len() {
+					return ""
+				}
+				self.state.columns[col as I64]
+			}
+			.None => ""
+		}
+	}
+
+	/// Returns the 0-based index of the column named `name` (exact, case-sensitive
+	/// match consistent with `Row.GetByName`), or `.None` if not present.
+
+	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		match self.state.handle {
+			.Some(_) => {
+				self.EnsureMeta()
+				self.state.colIndex.Get(name)
+			}
+			.None => .None
+		}
+	}
+
+	/// Reads column `col` (0-based) as a 32-bit integer.
+
+	pub fun ColumnInt(self, col: I32) -> I32 {
+		if self.db.IsClosed() {
+			return 0
+		}
+		match self.state.handle {
+			.Some(h) => self.db.state.api.CallColumnInt(h, col)
+			.None => 0
+		}
+	}
+
+	/// Reads column `col` (0-based) as a 64-bit integer.
+
+	pub fun ColumnI64(self, col: I32) -> I64 {
+		if self.db.IsClosed() {
+			return 0
+		}
+		match self.state.handle {
+			.Some(h) => self.db.state.api.CallColumnInt64(h, col)
+			.None => 0
+		}
+	}
+
+	/// Reads column `col` (0-based) as a 64-bit floating-point number.
+
+	pub fun ColumnF64(self, col: I32) -> F64 {
+		if self.db.IsClosed() {
+			return 0.0
+		}
+		match self.state.handle {
+			.Some(h) => self.db.state.api.CallColumnDouble(h, col)
+			.None => 0.0
+		}
+	}
+
+	/// Reads column `col` (0-based) as a UTF-8 `String`.
+
+	pub fun ColumnText(self, col: I32) -> String {
+		if self.db.IsClosed() {
+			return ""
+		}
+		match self.state.handle {
+			.Some(h) => {
+				let ptrOpt = self.db.state.api.CallColumnText(h, col)
+				let n = self.db.state.api.CallColumnBytes(h, col)
+				if n <= 0 {
+					return ""
+				}
+				match ptrOpt {
+					// SAFETY: pointer and validated byte length refer to a live buffer owned by the native library.
+					.Some(ptr) => unsafe sffi.StringFromBytes(ptr, n as I64)
+					.None => ""
+				}
+			}
+			.None => ""
+		}
+	}
+
+	/// Reads column `col` (0-based) as a raw byte list (`List[U8]`).
+
+	pub fun ColumnBlob(self, col: I32) -> List[U8] {
+		if self.db.IsClosed() {
+			return []
+		}
+		match self.state.handle {
+			.Some(h) => {
+				let ptrOpt = self.db.state.api.CallColumnBlob(h, col)
+				let n = self.db.state.api.CallColumnBytes(h, col) as I64
+				if n <= 0 {
+					return []
+				}
+				match ptrOpt {
+					.Some(raw) => {
+						let out: List[U8] = List[U8].WithCapacity(n)
+						let bytes = raw as *U8
+						var i: I64 = 0
+						for i < n {
+							// SAFETY: pointer is non-null and indexed strictly within validated native buffer bounds.
+							out.Push(unsafe bytes[i])
+							i += 1
+						}
+						out
+					}
+					.None => []
+				}
+			}
+			.None => []
+		}
+	}
+
+	/// Reads column `col` (0-based) into a dynamically-typed `Value` according to `ColumnType`.
+
+	pub fun ColumnValue(self, col: I32) -> Value {
+		match self.ColumnType(col) {
+			.Integer => .Integer(self.ColumnI64(col))
+			.Float => .Float(self.ColumnF64(col))
+			.Text => .Text(self.ColumnText(col))
+			.Blob => .Blob(self.ColumnBlob(col))
+			.Null => .Null
+		}
+	}
+
+	/// Materializes all columns of the current row into a `Row`.
+
+	pub fun ReadRow(self) -> Row {
+		if self.db.IsClosed() {
+			return Row{ columns: []; values: [] }
+		}
+		match self.state.handle {
+			.Some(_) => {}
+			.None => {
+				let emptyCols: List[String] = []
+				let emptyVals: List[Value] = []
+				return Row{ columns: emptyCols; values: emptyVals }
+			}
+		}
+		self.EnsureMeta()
+		let cols = self.state.columns
+		let vals: List[Value] = List[Value].WithCapacity(cols.Len())
+		var i: I64 = 0
+		for i < cols.Len() {
+			vals.Push(self.ColumnValue(i as I32))
+			i += 1
+		}
+		Row{ columns: cols; values: vals; colIndex: self.state.colIndex }
+	}
+}
