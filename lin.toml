@@ -1,11 +1,11 @@
 [package]
 name = "sqlite"
-version = "0.1.5"
+version = "0.1.6"
 entry = "src"
 description = "SQLite3 FFI bindings for Lin via core.ffi + dynload dynamic loading with prepared statements, typed bindings, and transactions."
 description_zh = "基于 core.ffi + dynload 动态加载的 Lin 语言 SQLite3 绑定库，支持预处理语句、类型化绑定与事务。"
 license = "Apache-2.0"
-lin = ">=0.22.0-rc.1"
+lin = ">=0.22.0"
 
 [dependencies]
 "lin-community/dynload" = ">=0.1.7"
