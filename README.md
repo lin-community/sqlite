@@ -59,7 +59,7 @@ Requires Lin `>=0.22.0`. Add to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/sqlite" = "0.1.3"
+"lin-community/sqlite" = "^0.1.7"
 ```
 
 Example:

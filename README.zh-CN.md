@@ -59,7 +59,7 @@
 
 ```toml
 [dependencies]
-"lin-community/sqlite" = "0.1.3"
+"lin-community/sqlite" = "^0.1.7"
 ```
 
 示例：
